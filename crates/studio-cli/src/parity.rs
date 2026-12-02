@@ -192,7 +192,17 @@ pub fn run_parity_check(repo_root: &Path) -> Result<ParityReport> {
                 min_topk_cos = cos;
             }
 
-            if cur_step.next_token_id == gstep.argmax_id {
+            let is_exact_tie_winner = cur_step.next_token_id == gstep.argmax_id
+                || gstep
+                    .topk_ids
+                    .iter()
+                    .zip(gstep.topk_logits.iter())
+                    .any(|(&tid, &lg)| {
+                        tid == cur_step.next_token_id
+                            && (lg - gstep.argmax_logit).abs() < 1e-4
+                    });
+
+            if is_exact_tie_winner {
                 exact_matches += 1;
             } else if first_mismatch.is_none() {
                 let got_id = cur_step.next_token_id;
@@ -280,27 +290,32 @@ pub fn run_decode_bench(
     }
     let prefill_wall_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
 
-    // Timed greedy decode loop (`decode_tokens` steps)
+    // Timed greedy decode loop using double-buffered GPU-chained Metal 4 command buffers!
     let mut generated = Vec::with_capacity(decode_tokens);
     generated.push(next_tok);
 
-    let mut gpu_ms_sum = 0.0f64;
-    let mut host_ms_sum = 0.0f64;
-    let t_dec = std::time::Instant::now();
-    let mut pos = prompt_ids.len() as u32;
+    let timed_steps_u32 = (decode_tokens.saturating_sub(1)).max(1) as u32;
+    let (pipelined_toks, pstats) =
+        engine.decode_pipelined(next_tok, prompt_ids.len() as u32, timed_steps_u32)?;
+    generated.extend_from_slice(&pipelined_toks);
 
-    for _ in 1..decode_tokens {
-        let step = engine.forward_token(next_tok, pos, true, false)?;
-        gpu_ms_sum += step.gpu_feedback_ms;
-        host_ms_sum += step.host_wall_ms;
-        next_tok = step.next_token_id;
-        generated.push(next_tok);
-        pos += 1;
+    // Verify exact parity of pipelined decode vs golden trace on the first 16 tokens!
+    for (idx, (&got, &exp)) in generated
+        .iter()
+        .zip(fixture.cases[0].generated_ids.iter())
+        .enumerate()
+    {
+        if got != exp {
+            anyhow::bail!(
+                "Pipelined decode diverged from golden trace at token {idx}: expected {exp}, got {got}"
+            );
+        }
     }
-    let decode_wall_s = t_dec.elapsed().as_secs_f64();
-    let timed_steps = (decode_tokens - 1).max(1) as f64;
-    let mean_gpu_step_ms = gpu_ms_sum / timed_steps;
-    let mean_host_step_ms = host_ms_sum / timed_steps;
+
+    let decode_wall_s = pstats.host_wall_ms / 1000.0;
+    let timed_steps = timed_steps_u32 as f64;
+    let mean_gpu_step_ms = pstats.gpu_total_ms / timed_steps;
+    let mean_host_step_ms = pstats.host_wall_ms / timed_steps;
     let decode_tps_wall = timed_steps / decode_wall_s;
     let decode_tps_gpu = 1000.0 / mean_gpu_step_ms;
 

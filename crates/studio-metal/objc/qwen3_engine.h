@@ -115,6 +115,25 @@ int studio_qwen3_profile_token(
     char *err_buf,
     size_t err_buf_len);
 
+typedef struct {
+    double gpu_total_ms;
+    double host_wall_ms;
+    uint32_t tokens_generated;
+} Q3PipelinedOutput;
+
+// Runs `num_steps` greedy decode tokens starting from `first_token_id` at `start_pos`
+// using double-buffered GPU-chained Metal 4 command buffers (zero CPU-GPU bubble!).
+// Writes all `num_steps` generated token IDs into `out_token_ids[0..num_steps]`.
+int studio_qwen3_decode_pipelined(
+    StudioQwen3Engine *engine,
+    uint32_t first_token_id,
+    uint32_t start_pos,
+    uint32_t num_steps,
+    uint32_t *out_token_ids,
+    Q3PipelinedOutput *out_stats,
+    char *err_buf,
+    size_t err_buf_len);
+
 // Copies the latest logits buffer [Q3_VOCAB_SIZE] (f32) to caller slice.
 const float *studio_qwen3_logits_ptr(const StudioQwen3Engine *engine);
 

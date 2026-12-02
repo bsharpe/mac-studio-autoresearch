@@ -89,6 +89,14 @@ pub struct Q3StageProfile {
     pub accounted_ms: f64,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Serialize, Default)]
+pub struct Q3PipelinedOutput {
+    pub gpu_total_ms: f64,
+    pub host_wall_ms: f64,
+    pub tokens_generated: u32,
+}
+
 unsafe extern "C" {
     fn studio_weight_arena_alloc(
         total_bytes: usize,
@@ -130,6 +138,17 @@ unsafe extern "C" {
         token_id: u32,
         pos: u32,
         out_profile: *mut Q3StageProfile,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> c_int;
+
+    fn studio_qwen3_decode_pipelined(
+        engine: *mut StudioQwen3Engine,
+        first_token_id: u32,
+        start_pos: u32,
+        num_steps: u32,
+        out_token_ids: *mut u32,
+        out_stats: *mut Q3PipelinedOutput,
         err_buf: *mut c_char,
         err_buf_len: usize,
     ) -> c_int;
@@ -302,6 +321,33 @@ impl Qwen3Metal4Engine {
             return Err(Metal4Error::Runtime(cstr_from_buf(&err_buf)));
         }
         Ok(prof)
+    }
+
+    pub fn decode_pipelined(
+        &mut self,
+        first_token_id: u32,
+        start_pos: u32,
+        num_steps: u32,
+    ) -> Result<(Vec<u32>, Q3PipelinedOutput), Metal4Error> {
+        let mut tokens = vec![0u32; num_steps as usize];
+        let mut stats = Q3PipelinedOutput::default();
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe {
+            studio_qwen3_decode_pipelined(
+                self.raw,
+                first_token_id,
+                start_pos,
+                num_steps,
+                tokens.as_mut_ptr(),
+                &mut stats,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(Metal4Error::Runtime(cstr_from_buf(&err_buf)));
+        }
+        Ok((tokens, stats))
     }
 
     pub fn logits(&self) -> &[f32] {
