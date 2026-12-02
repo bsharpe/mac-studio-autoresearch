@@ -1,3 +1,6 @@
+mod loader;
+mod parity;
+
 use anyhow::{Result, bail};
 use serde::Serialize;
 use std::env;
@@ -17,8 +20,13 @@ fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
 
     // Enforce zero-config symlink contract: explicitly reject --model-dir overrides.
-    if args.iter().any(|a| a == "--model-dir" || a.starts_with("--model-dir=")) {
-        bail!("--model-dir is forbidden by the zero-config symlink contract; use ./models/qwen3-coder-30b-a3b-4bit");
+    if args
+        .iter()
+        .any(|a| a == "--model-dir" || a.starts_with("--model-dir="))
+    {
+        bail!(
+            "--model-dir is forbidden by the zero-config symlink contract; use ./models/qwen3-coder-30b-a3b-4bit"
+        );
     }
 
     let json_mode = args.iter().any(|a| a == "--json");
@@ -27,8 +35,28 @@ fn main() -> Result<()> {
     match cmd {
         "probe" => cmd_probe(json_mode),
         "inspect-model" => cmd_inspect_model(json_mode),
-        other => bail!("unknown subcommand '{other}'. Usage: studio [probe|inspect-model] [--json]"),
+        "parity" => cmd_parity(json_mode),
+        "bench" => {
+            let decode_tokens = parse_usize_flag(&args, "--tokens").unwrap_or(256);
+            let max_seq_len = parse_usize_flag(&args, "--max-seq-len").unwrap_or(131_072) as u32;
+            cmd_bench(json_mode, decode_tokens, max_seq_len)
+        }
+        other => bail!(
+            "unknown subcommand '{other}'. Usage: studio [probe|inspect-model|parity|bench] [--json]"
+        ),
     }
+}
+
+fn parse_usize_flag(args: &[String], flag: &str) -> Option<usize> {
+    for i in 0..args.len() {
+        if args[i] == flag {
+            return args.get(i + 1).and_then(|v| v.parse().ok());
+        }
+        if let Some(rest) = args[i].strip_prefix(&format!("{flag}=")) {
+            return rest.parse().ok();
+        }
+    }
+    None
 }
 
 fn cmd_probe(json_mode: bool) -> Result<()> {
@@ -36,10 +64,12 @@ fn cmd_probe(json_mode: bool) -> Result<()> {
     let device = rt.device_info()?;
     let vec_add = rt.probe_vec_add(1_048_576)?;
     if !vec_add.passed {
-        bail!("Metal 4 vec_add correctness failed (max_err={})", vec_add.max_abs_error);
+        bail!(
+            "Metal 4 vec_add correctness failed (max_err={})",
+            vec_add.max_abs_error
+        );
     }
 
-    // Qwen3-Coder-30B-A3B q_proj shape: 4096 x 2048, 4-bit MLX group_size=64
     let dequant4 = rt.probe_dequant4_gemv(4096, 2048)?;
     if !dequant4.passed {
         bail!(
@@ -48,7 +78,6 @@ fn cmd_probe(json_mode: bool) -> Result<()> {
         );
     }
 
-    // 256 MiB streaming read across 8 timed iterations (+1 warmup) to measure unified memory ceiling
     let bw = rt.probe_bandwidth(256 * 1024 * 1024, 8)?;
 
     let report = FullProbeReport {
@@ -127,6 +156,88 @@ fn cmd_inspect_model(json_mode: bool) -> Result<()> {
             "  Active weights/tok (C=1): {:.3} GB -> 546 GB/s roofline: {:.1} tok/s",
             info.memory_budget.active_decode_weight_gb_per_token,
             info.memory_budget.roofline_short_decode_tps
+        );
+    }
+    Ok(())
+}
+
+fn cmd_parity(json_mode: bool) -> Result<()> {
+    let cwd = env::current_dir()?;
+    let report = parity::run_parity_check(Path::new(&cwd))?;
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Qwen3-Coder-30B-A3B Metal 4 Parity: {} | cold_load={:.0} ms (pack={:.0} ms)",
+            if report.passed { "PASS" } else { "FAIL" },
+            report.cold_load_ms,
+            report.parallel_pack_ms
+        );
+        println!(
+            "  Overall Top-1 Exact Match: {}/{} ({:.2}%) | min_topk_cos={:.6} | max_topk_logit_err={:.5}",
+            report.total_top1_exact,
+            report.total_steps,
+            report.overall_top1_rate * 100.0,
+            report.min_topk_cosine_sim,
+            report.max_topk_logit_abs_err
+        );
+        for c in &report.cases {
+            println!(
+                "  Case {:16}: {}/{} exact | min_cos={:.6} | max_err={:.5} | mean_gpu={:.2} ms ({:.1} tok/s)",
+                c.id,
+                c.top1_exact_matches,
+                c.steps_checked,
+                c.min_topk_cosine_sim,
+                c.max_topk_logit_abs_err,
+                c.mean_gpu_step_ms,
+                1000.0 / c.mean_gpu_step_ms.max(1e-6)
+            );
+            for ld in &c.layer_diffs {
+                println!(
+                    "    {:12}: l2 exp={:8.4} got={:8.4} (rel={:.2e}) head8_err={:.2e}",
+                    ld.stage, ld.expected_l2, ld.actual_l2, ld.l2_rel_err, ld.head8_max_abs_err
+                );
+            }
+            if let Some(ref m) = c.first_mismatch {
+                println!("    FIRST MISMATCH: {m}");
+            }
+        }
+    }
+    if !report.passed {
+        bail!(
+            "Parity gate failed: top1={}/{} max_err={:.5}",
+            report.total_top1_exact,
+            report.total_steps,
+            report.max_topk_logit_abs_err
+        );
+    }
+    Ok(())
+}
+
+fn cmd_bench(json_mode: bool, decode_tokens: usize, max_seq_len: u32) -> Result<()> {
+    let cwd = env::current_dir()?;
+    let report = parity::run_decode_bench(Path::new(&cwd), decode_tokens, max_seq_len)?;
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Qwen3-Coder-30B-A3B Metal 4 Real Decode Benchmark (KV: {}, max_seq_len={}):",
+            report.kv_precision, report.max_seq_len
+        );
+        println!(
+            "  Cold Load:        {:.3} s (parallel pack: {:.0} ms) [mlx-lm baseline: 2.906 s]",
+            report.cold_load_s, report.parallel_pack_ms
+        );
+        println!(
+            "  Decode TPS (wall): {:.1} tok/s ({:.2} ms/tok) [mlx-lm baseline: 137.0 tok/s]",
+            report.decode_tps_wall, report.mean_host_step_ms
+        );
+        println!(
+            "  Decode TPS (GPU):  {:.1} tok/s ({:.2} ms/tok) -> {:.1} GB/s ({:.1}% of 546 GB/s)",
+            report.decode_tps_gpu,
+            report.mean_gpu_step_ms,
+            report.effective_bandwidth_gbps,
+            report.pct_of_546gbps
         );
     }
     Ok(())

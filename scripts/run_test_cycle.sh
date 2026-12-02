@@ -63,13 +63,16 @@ fi
 BUILD_ST="pending"
 UNIT_ST="pending"
 METAL_ST="pending"
-MODEL_ST="pending"
+PARITY_ST="pending"
+BENCH_ST="pending"
+IS_REAL_MODEL=false
 FAILURE_MSG=""
 TIMED_OUT=false
 EXIT_CODE=0
 
 PROBE_JSON="null"
-MODEL_JSON="null"
+PARITY_JSON="null"
+BENCH_JSON="null"
 
 publish_receipt() {
   local now_ts elapsed_s tmp_json tmp_md
@@ -86,6 +89,7 @@ publish_receipt() {
     --argjson timed_out "$TIMED_OUT" \
     --argjson exit_code "$EXIT_CODE" \
     --arg failure "$FAILURE_MSG" \
+    --argjson is_real_model "$IS_REAL_MODEL" \
     --arg hw_model "$HW_MODEL" \
     --arg wired_limit_mb "$WIRED_LIMIT_MB" \
     --arg git_sha "$GIT_SHA" \
@@ -96,15 +100,19 @@ publish_receipt() {
     --arg build_st "$BUILD_ST" \
     --arg unit_st "$UNIT_ST" \
     --arg metal_st "$METAL_ST" \
-    --arg model_st "$MODEL_ST" \
+    --arg parity_st "$PARITY_ST" \
+    --arg bench_st "$BENCH_ST" \
     --argjson probe "$PROBE_JSON" \
-    --argjson model_info "$MODEL_JSON" \
+    --argjson parity "$PARITY_JSON" \
+    --argjson bench "$BENCH_JSON" \
     '{
-      schema_version: 1,
+      schema_version: 2,
       timestamp: $timestamp,
       timestamp_unix: $timestamp_unix,
-      mode: "metal4-bootstrap-cycle",
-      is_real_model: false,
+      mode: "qwen3-metal4-real-cycle",
+      is_real_model: $is_real_model,
+      context_length: (if $bench != null then $bench.max_seq_len else null end),
+      kv_precision: (if $bench != null then $bench.kv_precision else "NOT VALIDATED" end),
       deadline_seconds: $deadline_seconds,
       elapsed_seconds: $elapsed_seconds,
       timed_out: $timed_out,
@@ -126,22 +134,29 @@ publish_receipt() {
         build: $build_st,
         unit_tests: $unit_st,
         metal4_probe: $metal_st,
-        model_inspect: $model_st
+        golden_parity: $parity_st,
+        real_decode_bench: $bench_st
       },
       metal4_probe: $probe,
-      model_inspection: $model_info
+      golden_parity: $parity,
+      real_decode_bench: $bench
     }' > "$tmp_json"
   mv "$tmp_json" "$CYCLE_JSON"
 
-  local bw_gbps="n/a" dq_gbps="n/a" dq_err="n/a" mmap_ms="n/a" tensors="n/a"
+  local bw_gbps="n/a" top1="n/a" min_cos="n/a" cold_s="n/a" wall_tps="n/a" gpu_tps="n/a" eff_gbps="n/a" pct_peak="n/a"
   if [[ "$PROBE_JSON" != "null" ]]; then
     bw_gbps="$(printf '%s' "$PROBE_JSON" | jq -r '.bandwidth_256mib.bandwidth_gbps | (. * 10 | round / 10)')"
-    dq_gbps="$(printf '%s' "$PROBE_JSON" | jq -r '.dequant4_gemv_4096x2048.effective_gbps | (. * 10 | round / 10)')"
-    dq_err="$(printf '%s' "$PROBE_JSON" | jq -r '.dequant4_gemv_4096x2048.max_abs_error')"
   fi
-  if [[ "$MODEL_JSON" != "null" ]]; then
-    mmap_ms="$(printf '%s' "$MODEL_JSON" | jq -r '.mmap_load_ms | (. * 100 | round / 100)')"
-    tensors="$(printf '%s' "$MODEL_JSON" | jq -r '.tensor_count')"
+  if [[ "$PARITY_JSON" != "null" ]]; then
+    top1="$(printf '%s' "$PARITY_JSON" | jq -r '"\(.total_top1_exact)/\(.total_steps)"')"
+    min_cos="$(printf '%s' "$PARITY_JSON" | jq -r '.min_topk_cosine_sim | (. * 1000000 | round / 1000000)')"
+  fi
+  if [[ "$BENCH_JSON" != "null" ]]; then
+    cold_s="$(printf '%s' "$BENCH_JSON" | jq -r '.cold_load_s | (. * 1000 | round / 1000)')"
+    wall_tps="$(printf '%s' "$BENCH_JSON" | jq -r '.decode_tps_wall | (. * 10 | round / 10)')"
+    gpu_tps="$(printf '%s' "$BENCH_JSON" | jq -r '.decode_tps_gpu | (. * 10 | round / 10)')"
+    eff_gbps="$(printf '%s' "$BENCH_JSON" | jq -r '.effective_bandwidth_gbps | (. * 10 | round / 10)')"
+    pct_peak="$(printf '%s' "$BENCH_JSON" | jq -r '.pct_of_546gbps | (. * 10 | round / 10)')"
   fi
 
   cat > "$tmp_md" <<EOF
@@ -149,6 +164,7 @@ publish_receipt() {
 
 - **Timestamp:** \`${CYCLE_STAMP}\`
 - **Status:** \`$( (( EXIT_CODE == 0 )) && echo PASS || echo FAIL )\` (exit \`${EXIT_CODE}\`, elapsed \`${elapsed_s}s / ${MAX_CYCLE_SECONDS}s\`)
+- **Real Model Executed:** \`${IS_REAL_MODEL}\` (\`Qwen3-Coder-30B-A3B-Instruct\` 4-bit MLX, strict 16-bit \`bfloat16\` KV @ 128k)
 - **Hardware:** \`${HW_MODEL}\` (\`iogpu.wired_limit_mb=${WIRED_LIMIT_MB}\`)
 - **Git Revision:** \`${GIT_SHORT:-uncommitted}\` (dirty=\`${GIT_DIRTY}\`)
 - **Model Symlink:** \`${MODEL_SYMLINK}\` -> \`${MODEL_SNAP:-missing}\`
@@ -159,12 +175,17 @@ publish_receipt() {
 | Build (\`cargo build --release\`) | \`${BUILD_ST}\` |
 | Unit Tests (\`cargo test --release\`) | \`${UNIT_ST}\` |
 | Metal 4 Probe (\`studio probe\`) | \`${METAL_ST}\` |
-| Model Contract (\`studio inspect-model\`) | \`${MODEL_ST}\` |
+| Golden Logit Parity (\`studio parity\`) | \`${PARITY_ST}\` |
+| Real 128k-KV Decode Bench (\`studio bench\`) | \`${BENCH_ST}\` |
 
-## Key Measurements
-- **Metal 4 Streaming Bandwidth (256 MiB × 8):** \`${bw_gbps} GB/s\` (546 GB/s theoretical peak)
-- **Metal 4 MLX-4bit GEMV (4096×2048):** \`${dq_gbps} GB/s\` (max abs err \`${dq_err}\`)
-- **Zero-Copy Safetensors \`mmap\` + Header Verify:** \`${mmap_ms} ms\` (\`${tensors}\` tensors across 4 shards)
+## Real Model Measurements vs \`mlx-lm\` Baseline
+| Metric | Custom Metal 4 | \`mlx-lm 0.32.2\` Baseline |
+| :--- | ---: | ---: |
+| **Cold Load (16 GiB weights + 12 GiB 128k KV)** | **\`${cold_s} s\`** | \`2.906 s\` |
+| **Single-Stream Decode TPS (wall, 256 tok)** | **\`${wall_tps} tok/s\`** | \`137.0 tok/s\` |
+| **Single-Stream Decode TPS (GPU)** | **\`${gpu_tps} tok/s\`** (\`${eff_gbps} GB/s\`, \`${pct_peak}%\` of 546 GB/s) | — |
+| **Golden Top-1 Exact Match / Min Cosine** | **\`${top1}\`** (\`cos=${min_cos}\`) | Reference Oracle |
+| **Metal 4 Streaming Bandwidth (256 MiB × 8)** | \`${bw_gbps} GB/s\` | 546 GB/s Peak |
 EOF
 
   if [[ -n "$FAILURE_MSG" ]]; then
@@ -181,7 +202,7 @@ if [[ "$HW_MODEL" != "Mac16,9" ]]; then
   exit 1
 fi
 
-echo "[1/4] Building release workspace (Rust + Metal 4 bridge + offline .metallib) ..."
+echo "[1/5] Building release workspace (Rust + Metal 4 bridge + offline .metallib) ..."
 if run_bounded cargo build --release --workspace; then
   BUILD_ST="pass"
 else
@@ -193,7 +214,7 @@ else
   exit "$rc"
 fi
 
-echo "[2/4] Running release unit tests ..."
+echo "[2/5] Running release unit tests ..."
 if run_bounded cargo test --release --workspace; then
   UNIT_ST="pass"
 else
@@ -205,7 +226,7 @@ else
   exit "$rc"
 fi
 
-echo "[3/4] Running Metal 4 GPU probe ..."
+echo "[3/5] Running Metal 4 GPU probe ..."
 if PROBE_OUT="$(run_bounded ./target/release/studio probe --json)"; then
   PROBE_JSON="$PROBE_OUT"
   METAL_ST="pass"
@@ -218,16 +239,30 @@ else
   exit "$rc"
 fi
 
-echo "[4/4] Verifying model symlink, shards, and 128k/256k FP16 KV budget ..."
-if MODEL_OUT="$(run_bounded ./target/release/studio inspect-model --json)"; then
-  MODEL_JSON="$MODEL_OUT"
-  MODEL_ST="pass"
+echo "[4/5] Running real-model 48-layer golden logit parity check ..."
+if PARITY_OUT="$(run_bounded ./target/release/studio parity --json)"; then
+  PARITY_JSON="$PARITY_OUT"
+  PARITY_ST="pass"
 else
   rc=$?
-  MODEL_ST="fail"
+  PARITY_ST="fail"
   EXIT_CODE=$rc
   (( rc == 124 )) && TIMED_OUT=true
-  FAILURE_MSG="studio inspect-model failed (rc=${rc})"
+  FAILURE_MSG="studio parity failed (rc=${rc})"
+  exit "$rc"
+fi
+
+echo "[5/5] Running real-model 256-token decode benchmark (strict 16-bit BF16 KV @ 128k) ..."
+if BENCH_OUT="$(run_bounded ./target/release/studio bench --tokens 256 --max-seq-len 131072 --json)"; then
+  BENCH_JSON="$BENCH_OUT"
+  BENCH_ST="pass"
+  IS_REAL_MODEL=true
+else
+  rc=$?
+  BENCH_ST="fail"
+  EXIT_CODE=$rc
+  (( rc == 124 )) && TIMED_OUT=true
+  FAILURE_MSG="studio bench failed (rc=${rc})"
   exit "$rc"
 fi
 

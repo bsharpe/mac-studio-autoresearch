@@ -1,10 +1,13 @@
+pub mod qwen3;
+
 use serde::Serialize;
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int};
 use std::process::Command;
 use thiserror::Error;
 
-const METALLIB_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/studio_kernels.metallib"));
+pub(crate) const METALLIB_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/studio_kernels.metallib"));
 
 pub const EXPECTED_HW_MODEL: &str = "Mac16,9";
 pub const PEAK_UNIFIED_BW_GBPS: f64 = 546.0;
@@ -161,7 +164,7 @@ pub struct Metal4Runtime {
     hw_model: String,
 }
 
-fn read_sysctl(key: &str) -> String {
+pub(crate) fn read_sysctl(key: &str) -> String {
     Command::new("sysctl")
         .args(["-n", key])
         .output()
@@ -171,7 +174,7 @@ fn read_sysctl(key: &str) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-fn cstr_from_buf(buf: &[c_char]) -> String {
+pub(crate) fn cstr_from_buf(buf: &[c_char]) -> String {
     unsafe { CStr::from_ptr(buf.as_ptr()) }
         .to_string_lossy()
         .into_owned()
