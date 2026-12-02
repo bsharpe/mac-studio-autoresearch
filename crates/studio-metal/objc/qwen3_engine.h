@@ -13,6 +13,9 @@ extern "C" {
 #define Q3_TRACE_SLOTS 8
 #define Q3_HIDDEN_DIM 2048
 #define Q3_VOCAB_SIZE 151936
+#define Q3_KV_BLOCK_SIZE 16
+#define Q3_MAX_BATCH_TOKENS 128
+#define Q3_MAX_BATCH_SEQS 16
 
 typedef struct StudioQwen3Engine StudioQwen3Engine;
 typedef struct StudioWeightArena StudioWeightArena;
@@ -106,6 +109,19 @@ int studio_qwen3_forward_token(
     char *err_buf,
     size_t err_buf_len);
 
+// Runs a single token forward pass using an explicit paged KV block table (`page_table[0..page_table_len]`,
+// where `page_table[pos / 16]` holds the physical block ID for token `pos`).
+int studio_qwen3_forward_token_paged(
+    StudioQwen3Engine *engine,
+    uint32_t token_id,
+    uint32_t pos,
+    const uint32_t *page_table,
+    uint32_t page_table_len,
+    bool compute_logits,
+    Q3StepOutput *out_step,
+    char *err_buf,
+    size_t err_buf_len);
+
 // Runs a single token forward pass with per-stage MTL4CounterHeap timestamp profiling.
 int studio_qwen3_profile_token(
     StudioQwen3Engine *engine,
@@ -134,8 +150,46 @@ int studio_qwen3_decode_pipelined(
     char *err_buf,
     size_t err_buf_len);
 
+typedef struct {
+    uint32_t batch_size;          // 1..Q3_MAX_BATCH_TOKENS
+    uint32_t num_seqs;            // 1..Q3_MAX_BATCH_SEQS
+    uint32_t num_logit_tokens;    // 0..Q3_MAX_BATCH_SEQS
+    bool is_single_seq_prefill;   // true -> all tokens belong to seq 0 in ascending pos order
+    const uint32_t *token_ids;    // [batch_size]
+    const uint32_t *positions;    // [batch_size]
+    const uint32_t *seq_ids;      // [batch_size] (each in 0..num_seqs-1)
+    const uint32_t *logit_indices;// [num_logit_tokens] (indices in 0..batch_size-1)
+    const uint32_t *seq_page_tables; // [num_seqs * page_table_stride]
+    uint32_t page_table_stride;   // number of block IDs per sequence row
+} Q3BatchDesc;
+
+typedef struct {
+    double gpu_ms;
+    double host_wall_ms;
+    uint32_t next_token_ids[Q3_MAX_BATCH_SEQS];
+} Q3BatchOutput;
+
+// Runs a batched forward pass (chunked prefill B<=128 or concurrent multi-seq decode C<=16)
+// inside ONE Metal 4 command buffer over strict 16-bit BF16 paged KV cache.
+int studio_qwen3_forward_batch(
+    StudioQwen3Engine *engine,
+    const Q3BatchDesc *desc,
+    Q3BatchOutput *out_batch,
+    char *err_buf,
+    size_t err_buf_len);
+
+int studio_qwen3_profile_batch(
+    StudioQwen3Engine *engine,
+    const Q3BatchDesc *desc,
+    Q3StageProfile *out_profile,
+    char *err_buf,
+    size_t err_buf_len);
+
 // Copies the latest logits buffer [Q3_VOCAB_SIZE] (f32) to caller slice.
 const float *studio_qwen3_logits_ptr(const StudioQwen3Engine *engine);
+
+// Returns pointer to the batched logits buffer [Q3_MAX_BATCH_SEQS * Q3_VOCAB_SIZE] (f32).
+const float *studio_qwen3_batch_logits_ptr(const StudioQwen3Engine *engine);
 
 // Returns pointer to the 8 x 2048 float trace buffer from the last step with capture_trace=true.
 // Slots: 0=embed, 1=layer0, 2=layer1, 3=layer11, 4=layer23, 5=layer35, 6=layer47, 7=final_norm.

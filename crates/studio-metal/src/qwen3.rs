@@ -6,6 +6,9 @@ pub const Q3_NUM_LAYERS: usize = 48;
 pub const Q3_TRACE_SLOTS: usize = 8;
 pub const Q3_HIDDEN_DIM: usize = 2048;
 pub const Q3_VOCAB_SIZE: usize = 151_936;
+pub const Q3_KV_BLOCK_SIZE: usize = 16;
+pub const Q3_MAX_BATCH_TOKENS: usize = 128;
+pub const Q3_MAX_BATCH_SEQS: usize = 16;
 
 #[repr(C)]
 struct StudioWeightArena {
@@ -97,6 +100,39 @@ pub struct Q3PipelinedOutput {
     pub tokens_generated: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct Q3BatchDescRaw {
+    batch_size: u32,
+    num_seqs: u32,
+    num_logit_tokens: u32,
+    is_single_seq_prefill: bool,
+    token_ids: *const u32,
+    positions: *const u32,
+    seq_ids: *const u32,
+    logit_indices: *const u32,
+    seq_page_tables: *const u32,
+    page_table_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Q3BatchOutput {
+    pub gpu_ms: f64,
+    pub host_wall_ms: f64,
+    pub next_token_ids: [u32; Q3_MAX_BATCH_SEQS],
+}
+
+impl Default for Q3BatchOutput {
+    fn default() -> Self {
+        Self {
+            gpu_ms: 0.0,
+            host_wall_ms: 0.0,
+            next_token_ids: [0; Q3_MAX_BATCH_SEQS],
+        }
+    }
+}
+
 unsafe extern "C" {
     fn studio_weight_arena_alloc(
         total_bytes: usize,
@@ -133,6 +169,18 @@ unsafe extern "C" {
         err_buf_len: usize,
     ) -> c_int;
 
+    fn studio_qwen3_forward_token_paged(
+        engine: *mut StudioQwen3Engine,
+        token_id: u32,
+        pos: u32,
+        page_table: *const u32,
+        page_table_len: u32,
+        compute_logits: bool,
+        out_step: *mut Q3StepOutput,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> c_int;
+
     fn studio_qwen3_profile_token(
         engine: *mut StudioQwen3Engine,
         token_id: u32,
@@ -153,7 +201,24 @@ unsafe extern "C" {
         err_buf_len: usize,
     ) -> c_int;
 
+    fn studio_qwen3_forward_batch(
+        engine: *mut StudioQwen3Engine,
+        desc: *const Q3BatchDescRaw,
+        out_batch: *mut Q3BatchOutput,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> c_int;
+
+    fn studio_qwen3_profile_batch(
+        engine: *mut StudioQwen3Engine,
+        desc: *const Q3BatchDescRaw,
+        out_profile: *mut Q3StageProfile,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> c_int;
+
     fn studio_qwen3_logits_ptr(engine: *const StudioQwen3Engine) -> *const f32;
+    fn studio_qwen3_batch_logits_ptr(engine: *const StudioQwen3Engine) -> *const f32;
     fn studio_qwen3_trace_ptr(engine: *const StudioQwen3Engine) -> *const f32;
 }
 
@@ -232,6 +297,9 @@ pub struct Qwen3Metal4Engine {
     max_seq_len: u32,
 }
 
+// Safety: Qwen3Metal4Engine owns its Metal 4 queue/buffers exclusively and is moved to one scheduler thread.
+unsafe impl Send for Qwen3Metal4Engine {}
+
 impl Qwen3Metal4Engine {
     pub fn new(
         arena: WeightArena,
@@ -266,6 +334,38 @@ impl Qwen3Metal4Engine {
 
     pub fn max_seq_len(&self) -> u32 {
         self.max_seq_len
+    }
+
+    pub fn num_kv_blocks(&self) -> usize {
+        (self.max_seq_len as usize) / Q3_KV_BLOCK_SIZE
+    }
+
+    pub fn forward_token_paged(
+        &mut self,
+        token_id: u32,
+        pos: u32,
+        page_table: &[u32],
+        compute_logits: bool,
+    ) -> Result<Q3StepOutput, Metal4Error> {
+        let mut out = Q3StepOutput::default();
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe {
+            studio_qwen3_forward_token_paged(
+                self.raw,
+                token_id,
+                pos,
+                page_table.as_ptr(),
+                page_table.len() as u32,
+                compute_logits,
+                &mut out,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(Metal4Error::Runtime(cstr_from_buf(&err_buf)));
+        }
+        Ok(out)
     }
 
     pub fn forward_token(
@@ -355,6 +455,183 @@ impl Qwen3Metal4Engine {
             let ptr = studio_qwen3_logits_ptr(self.raw);
             std::slice::from_raw_parts(ptr, Q3_VOCAB_SIZE)
         }
+    }
+
+    pub fn profile_batch_prefill(
+        &mut self,
+        tokens: &[u32],
+        start_pos: u32,
+        page_table: &[u32],
+        compute_last_logits: bool,
+    ) -> Result<Q3StageProfile, Metal4Error> {
+        let b = tokens.len();
+        let positions: Vec<u32> = (0..b as u32).map(|i| start_pos + i).collect();
+        let seq_ids = vec![0u32; b];
+        let logit_idx = [(b - 1) as u32];
+        let desc = Q3BatchDescRaw {
+            batch_size: b as u32,
+            num_seqs: 1,
+            num_logit_tokens: if compute_last_logits { 1 } else { 0 },
+            is_single_seq_prefill: true,
+            token_ids: tokens.as_ptr(),
+            positions: positions.as_ptr(),
+            seq_ids: seq_ids.as_ptr(),
+            logit_indices: logit_idx.as_ptr(),
+            seq_page_tables: page_table.as_ptr(),
+            page_table_stride: page_table.len() as u32,
+        };
+        let mut prof = Q3StageProfile::default();
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe {
+            studio_qwen3_profile_batch(self.raw, &desc, &mut prof, err_buf.as_mut_ptr(), err_buf.len())
+        };
+        if rc != 0 {
+            return Err(Metal4Error::Runtime(cstr_from_buf(&err_buf)));
+        }
+        Ok(prof)
+    }
+
+    pub fn profile_batch_decode(
+        &mut self,
+        token_ids: &[u32],
+        positions: &[u32],
+        page_tables: &[&[u32]],
+    ) -> Result<Q3StageProfile, Metal4Error> {
+        let c = token_ids.len();
+        let stride = page_tables.iter().map(|pt| pt.len()).max().unwrap_or(1).max(1);
+        let mut flat_pt = vec![0u32; c * stride];
+        let seq_ids: Vec<u32> = (0..c as u32).collect();
+        let logit_indices: Vec<u32> = (0..c as u32).collect();
+        for (i, pt) in page_tables.iter().enumerate() {
+            flat_pt[i * stride..i * stride + pt.len()].copy_from_slice(pt);
+        }
+        let desc = Q3BatchDescRaw {
+            batch_size: c as u32,
+            num_seqs: c as u32,
+            num_logit_tokens: c as u32,
+            is_single_seq_prefill: false,
+            token_ids: token_ids.as_ptr(),
+            positions: positions.as_ptr(),
+            seq_ids: seq_ids.as_ptr(),
+            logit_indices: logit_indices.as_ptr(),
+            seq_page_tables: flat_pt.as_ptr(),
+            page_table_stride: stride as u32,
+        };
+        let mut prof = Q3StageProfile::default();
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe {
+            studio_qwen3_profile_batch(self.raw, &desc, &mut prof, err_buf.as_mut_ptr(), err_buf.len())
+        };
+        if rc != 0 {
+            return Err(Metal4Error::Runtime(cstr_from_buf(&err_buf)));
+        }
+        Ok(prof)
+    }
+
+    pub fn batch_logits(&self, slot: usize) -> &[f32] {
+        assert!(slot < Q3_MAX_BATCH_SEQS, "batch logit slot out of range");
+        unsafe {
+            let ptr = studio_qwen3_batch_logits_ptr(self.raw).add(slot * Q3_VOCAB_SIZE);
+            std::slice::from_raw_parts(ptr, Q3_VOCAB_SIZE)
+        }
+    }
+
+    /// Runs a batched chunked prefill (`B <= 128`) for a single sequence over paged BF16 KV blocks.
+    pub fn prefill_chunk_paged(
+        &mut self,
+        tokens: &[u32],
+        start_pos: u32,
+        page_table: &[u32],
+        compute_last_logits: bool,
+    ) -> Result<Q3BatchOutput, Metal4Error> {
+        if tokens.is_empty() || tokens.len() > Q3_MAX_BATCH_TOKENS {
+            return Err(Metal4Error::Runtime(format!(
+                "prefill_chunk_paged expects 1..={Q3_MAX_BATCH_TOKENS} tokens, got {}",
+                tokens.len()
+            )));
+        }
+        let b = tokens.len();
+        let positions: Vec<u32> = (0..b as u32).map(|i| start_pos + i).collect();
+        let seq_ids = vec![0u32; b];
+        let logit_idx = [(b - 1) as u32];
+        let desc = Q3BatchDescRaw {
+            batch_size: b as u32,
+            num_seqs: 1,
+            num_logit_tokens: if compute_last_logits { 1 } else { 0 },
+            is_single_seq_prefill: true,
+            token_ids: tokens.as_ptr(),
+            positions: positions.as_ptr(),
+            seq_ids: seq_ids.as_ptr(),
+            logit_indices: logit_idx.as_ptr(),
+            seq_page_tables: page_table.as_ptr(),
+            page_table_stride: page_table.len() as u32,
+        };
+        let mut out = Q3BatchOutput::default();
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe {
+            studio_qwen3_forward_batch(
+                self.raw,
+                &desc,
+                &mut out,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(Metal4Error::Runtime(cstr_from_buf(&err_buf)));
+        }
+        Ok(out)
+    }
+
+    /// Runs a concurrent batched decode step across `C = 1..=16` independent sequences over paged BF16 KV!
+    pub fn decode_batch_paged(
+        &mut self,
+        token_ids: &[u32],
+        positions: &[u32],
+        page_tables: &[&[u32]],
+    ) -> Result<Q3BatchOutput, Metal4Error> {
+        let c = token_ids.len();
+        if c == 0 || c > Q3_MAX_BATCH_SEQS || positions.len() != c || page_tables.len() != c {
+            return Err(Metal4Error::Runtime(
+                "invalid arguments to decode_batch_paged".into(),
+            ));
+        }
+        let stride = page_tables.iter().map(|pt| pt.len()).max().unwrap_or(1).max(1);
+        let mut flat_pt = vec![0u32; c * stride];
+        let mut seq_ids = Vec::with_capacity(c);
+        let mut logit_indices = Vec::with_capacity(c);
+        for (i, pt) in page_tables.iter().enumerate() {
+            flat_pt[i * stride..i * stride + pt.len()].copy_from_slice(pt);
+            seq_ids.push(i as u32);
+            logit_indices.push(i as u32);
+        }
+        let desc = Q3BatchDescRaw {
+            batch_size: c as u32,
+            num_seqs: c as u32,
+            num_logit_tokens: c as u32,
+            is_single_seq_prefill: false,
+            token_ids: token_ids.as_ptr(),
+            positions: positions.as_ptr(),
+            seq_ids: seq_ids.as_ptr(),
+            logit_indices: logit_indices.as_ptr(),
+            seq_page_tables: flat_pt.as_ptr(),
+            page_table_stride: stride as u32,
+        };
+        let mut out = Q3BatchOutput::default();
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe {
+            studio_qwen3_forward_batch(
+                self.raw,
+                &desc,
+                &mut out,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(Metal4Error::Runtime(cstr_from_buf(&err_buf)));
+        }
+        Ok(out)
     }
 
     /// Returns 8 trace slots (`embed`, `layer_0`, `layer_1`, `layer_11`, `layer_23`, `layer_35`, `layer_47`, `final_norm`),

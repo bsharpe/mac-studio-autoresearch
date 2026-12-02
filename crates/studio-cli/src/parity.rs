@@ -342,3 +342,121 @@ pub fn run_decode_bench(
         generated_token_ids_head16: generated.into_iter().take(16).collect(),
     })
 }
+
+/// Verifies BOTH batched chunked prefill AND concurrent multi-sequence batched decode
+/// over non-contiguous paged BF16 KV blocks against the golden MLX oracle!
+pub fn run_batch_parity_check(repo_root: &Path) -> Result<()> {
+    let golden_path = repo_root.join("evals/golden_qwen3_coder_30b_a3b_4bit.json");
+    let raw = fs::read_to_string(&golden_path)?;
+    let fixture: GoldenFixture = serde_json::from_str(&raw)?;
+    let (mut engine, _) = load_qwen3_engine(repo_root, 4096)?;
+
+    let num_cases = fixture.cases.len();
+    let mut page_tables: Vec<Vec<u32>> = Vec::new();
+    let mut positions: Vec<u32> = Vec::new();
+    let mut next_toks: Vec<u32> = Vec::new();
+
+    // Assign scrambled non-contiguous physical KV blocks to each golden case!
+    for (ci, case) in fixture.cases.iter().enumerate() {
+        let pt: Vec<u32> = (0..16u32).map(|k| (ci as u32) * 32 + 15 - k).collect();
+        // Prefill entire prompt in ONE batched chunk (or split into chunks of 16 to test multi-chunk prefill!)
+        let chunk_sz = 16usize;
+        let mut pos = 0u32;
+        let mut last_out = None;
+        for chunk in case.prompt_ids.chunks(chunk_sz) {
+            let is_last = (pos as usize) + chunk.len() == case.prompt_ids.len();
+            let out = engine.prefill_chunk_paged(chunk, pos, &pt, is_last)?;
+            pos += chunk.len() as u32;
+            if is_last {
+                last_out = Some(out);
+            }
+        }
+        let out = last_out.unwrap();
+        let got_id = out.next_token_ids[0];
+        let exp = &case.steps[0];
+        let logits = engine.batch_logits(0);
+        let cos = topk_cos(logits, &exp.topk_ids, &exp.topk_logits);
+        println!(
+            "  Batch Prefill [{:16}]: tok={} (exp={}) cos={:.6} gpu={:.2} ms",
+            case.id, got_id, exp.argmax_id, cos, out.gpu_ms
+        );
+        if got_id != exp.argmax_id || cos < 0.999 {
+            anyhow::bail!(
+                "Batch prefill parity failed for {}: got {} exp {} cos {:.6}",
+                case.id,
+                got_id,
+                exp.argmax_id,
+                cos
+            );
+        }
+        page_tables.push(pt);
+        positions.push(case.prompt_ids.len() as u32);
+        next_toks.push(got_id);
+    }
+
+    // Now decode ALL golden cases CONCURRENTLY in batched multi-sequence decode!
+    let min_steps = fixture.cases.iter().map(|c| c.steps.len()).min().unwrap_or(1);
+    let mut min_cos = 1.0f64;
+    let mut total_checked = 0usize;
+    let mut gpu_sum_ms = 0.0f64;
+
+    for step_idx in 1..min_steps {
+        let pt_refs: Vec<&[u32]> = page_tables.iter().map(|v| v.as_slice()).collect();
+        let cur_toks: Vec<u32> = fixture
+            .cases
+            .iter()
+            .map(|c| c.generated_ids[step_idx - 1])
+            .collect();
+        let out = engine.decode_batch_paged(&cur_toks, &positions, &pt_refs)?;
+        gpu_sum_ms += out.gpu_ms;
+        for ci in 0..num_cases {
+            let exp = &fixture.cases[ci].steps[step_idx];
+            let got = out.next_token_ids[ci];
+            let logits = engine.batch_logits(ci);
+            let cos = topk_cos(logits, &exp.topk_ids, &exp.topk_logits);
+            if cos < min_cos {
+                min_cos = cos;
+            }
+            total_checked += 1;
+            if got != exp.argmax_id || cos < 0.999 {
+                anyhow::bail!(
+                    "Batch decode parity failed for {} step {}: got {} exp {} cos {:.6}",
+                    fixture.cases[ci].id,
+                    step_idx,
+                    got,
+                    exp.argmax_id,
+                    cos
+                );
+            }
+            positions[ci] += 1;
+        }
+    }
+
+    let steps_run = min_steps - 1;
+    let agg_tps = ((steps_run * num_cases) as f64) / (gpu_sum_ms / 1000.0);
+    println!(
+        "  Batch Decode (C={}, {} steps): PASS ({}/{} exact, min_cos={:.6}, mean_gpu={:.2} ms -> {:.1} agg tok/s)",
+        num_cases,
+        steps_run,
+        total_checked,
+        total_checked,
+        min_cos,
+        gpu_sum_ms / (steps_run as f64),
+        agg_tps
+    );
+    Ok(())
+}
+
+fn topk_cos(logits: &[f32], topk_ids: &[u32], topk_logits: &[f32]) -> f64 {
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (&tid, &exp) in topk_ids.iter().zip(topk_logits.iter()) {
+        let a = exp as f64;
+        let b = logits[tid as usize] as f64;
+        dot += a * b;
+        na += a * a;
+        nb += b * b;
+    }
+    dot / (na.sqrt() * nb.sqrt()).max(1e-12)
+}

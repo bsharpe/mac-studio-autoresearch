@@ -1,0 +1,16 @@
+[package]
+name = "studio-serve"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum = { version = "0.8", features = ["json"] }
+rand = "0.9"
+serde.workspace = true
+serde_json.workspace = true
+studio-metal = { path = "../studio-metal" }
+studio-model = { path = "../studio-model" }
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+tokio-stream = "0.1"

@@ -1,12 +1,12 @@
 # Latest Autoresearch Cycle Receipt
 
-- **Timestamp:** `20261202-143420`
-- **Status:** `PASS` (exit `0`, elapsed `5s / 300s`)
+- **Timestamp:** `20261202-162553`
+- **Status:** `PASS` (exit `0`, elapsed `17s / 300s`)
 - **Real Model Executed:** `true` (`Qwen3-Coder-30B-A3B-Instruct` 4-bit MLX, strict 16-bit `bfloat16` KV @ 128k)
 - **Hardware:** `Mac16,9` (`iogpu.wired_limit_mb=0`)
-- **Git Revision:** `4019f48` (dirty=`true`)
+- **Git Revision:** `a3fe919` (dirty=`true`)
 - **Model Symlink:** `models/qwen3-coder-30b-a3b-4bit` -> `604160511eb5f82a34195958438deb4a3005153e`
-- **Receipt JSON:** `results/cycle-20261202-143420.json`
+- **Receipt JSON:** `results/cycle-20261202-162553.json`
 
 | Stage | Status |
 | :--- | :--- |
@@ -19,8 +19,8 @@
 ## Real Model Measurements vs `mlx-lm` Baseline
 | Metric | Custom Metal 4 | `mlx-lm 0.32.2` Baseline |
 | :--- | ---: | ---: |
-| **Cold Load (16 GiB weights + 12 GiB 128k KV)** | **`1.426 s`** | `2.906 s` |
-| **Single-Stream Decode TPS (wall, 256 tok)** | **`202.7 tok/s`** | `137.0 tok/s` |
-| **Single-Stream Decode TPS (GPU)** | **`202.7 tok/s`** (`348.1 GB/s`, `63.8%` of 546 GB/s) | — |
+| **Cold Load (16 GiB weights + 12 GiB 128k KV)** | **`1.451 s`** | `2.906 s` |
+| **Single-Stream Decode TPS (wall, 256 tok)** | **`201.3 tok/s`** | `137.0 tok/s` |
+| **Single-Stream Decode TPS (GPU)** | **`201.3 tok/s`** (`345.7 GB/s`, `63.3%` of 546 GB/s) | — |
 | **Golden Top-1 Exact Match / Min Cosine** | **`44/44`** (`cos=0.999348`) | Reference Oracle |
-| **Metal 4 Streaming Bandwidth (256 MiB × 8)** | `466.8 GB/s` | 546 GB/s Peak |
+| **Metal 4 Streaming Bandwidth (256 MiB × 8)** | `492.4 GB/s` | 546 GB/s Peak |

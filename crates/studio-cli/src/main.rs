@@ -4,9 +4,18 @@ mod parity;
 use anyhow::{Result, bail};
 use serde::Serialize;
 use std::env;
+use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
 use studio_metal::{BandwidthProbe, Dequant4Probe, DeviceInfo, Metal4Runtime, VecAddProbe};
-use studio_model::Qwen3MappedCheckpoint;
+use studio_model::{MAX_CONTEXT_SUPPORTED, MIN_CONTEXT_FLOOR, Qwen3MappedCheckpoint};
+use studio_serve::chat_template::{ChatMessage, MessageContent, render_qwen3_chat_template};
+use studio_serve::sampler::{SamplingParams, TokenSampler};
+use studio_serve::scheduler::spawn_scheduler;
+use studio_serve::server::{AppState, SERVED_MODEL_ID, serve_http};
+use studio_serve::tokenizer::Qwen3Tokenizer;
 
 #[derive(Serialize)]
 struct FullProbeReport {
@@ -35,15 +44,42 @@ fn main() -> Result<()> {
     match cmd {
         "probe" => cmd_probe(json_mode),
         "inspect-model" => cmd_inspect_model(json_mode),
-        "parity" => cmd_parity(json_mode),
-        "profile" => cmd_profile(json_mode),
+        "parity" => {
+            if args.iter().any(|a| a == "--batch") {
+                parity::run_batch_parity_check(Path::new(&env::current_dir()?))
+            } else {
+                cmd_parity(json_mode)
+            }
+        }
+        "profile" => {
+            if args.iter().any(|a| a == "--batch") {
+                cmd_profile_batch()
+            } else {
+                cmd_profile(json_mode)
+            }
+        }
         "bench" => {
             let decode_tokens = parse_usize_flag(&args, "--tokens").unwrap_or(256);
             let max_seq_len = parse_usize_flag(&args, "--max-seq-len").unwrap_or(131_072) as u32;
             cmd_bench(json_mode, decode_tokens, max_seq_len)
         }
+        "generate" => {
+            let prompt = parse_string_flag(&args, "--prompt")
+                .unwrap_or_else(|| "Write a concise Rust function to merge overlapping intervals.".into());
+            let system = parse_string_flag(&args, "--system");
+            let max_tokens = parse_usize_flag(&args, "--max-tokens").unwrap_or(256);
+            let temperature = parse_f32_flag(&args, "--temperature").unwrap_or(0.0);
+            let max_seq_len = parse_usize_flag(&args, "--max-seq-len").unwrap_or(131_072) as u32;
+            cmd_generate(&prompt, system.as_deref(), max_tokens, temperature, max_seq_len)
+        }
+        "serve" => {
+            let host = parse_string_flag(&args, "--host").unwrap_or_else(|| "127.0.0.1".into());
+            let port = parse_usize_flag(&args, "--port").unwrap_or(8080) as u16;
+            let max_seq_len = parse_usize_flag(&args, "--max-seq-len").unwrap_or(MIN_CONTEXT_FLOOR) as u32;
+            cmd_serve(&host, port, max_seq_len)
+        }
         other => bail!(
-            "unknown subcommand '{other}'. Usage: studio [probe|inspect-model|parity|profile|bench] [--json]"
+            "unknown subcommand '{other}'. Usage: studio [probe|inspect-model|parity|profile|bench|generate|serve] [--json]"
         ),
     }
 }
@@ -58,6 +94,22 @@ fn parse_usize_flag(args: &[String], flag: &str) -> Option<usize> {
         }
     }
     None
+}
+
+fn parse_string_flag(args: &[String], flag: &str) -> Option<String> {
+    for i in 0..args.len() {
+        if args[i] == flag {
+            return args.get(i + 1).cloned();
+        }
+        if let Some(rest) = args[i].strip_prefix(&format!("{flag}=")) {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
+fn parse_f32_flag(args: &[String], flag: &str) -> Option<f32> {
+    parse_string_flag(args, flag).and_then(|v| v.parse().ok())
 }
 
 fn cmd_probe(json_mode: bool) -> Result<()> {
@@ -215,6 +267,57 @@ fn cmd_parity(json_mode: bool) -> Result<()> {
     Ok(())
 }
 
+fn cmd_profile_batch() -> Result<()> {
+    let cwd = env::current_dir()?;
+    let (mut engine, _) = loader::load_qwen3_engine(Path::new(&cwd), 36_864)?;
+    let pt: Vec<u32> = (0..(36_864 / 16) as u32).collect();
+    let toks128: Vec<u32> = (100..228).collect();
+
+    // Warmup
+    let _ = engine.prefill_chunk_paged(&toks128, 0, &pt, false)?;
+
+    // 1. Profile B=128 prefill @ pos=4096
+    let p_pre4k = engine.profile_batch_prefill(&toks128, 4096, &pt, false)?;
+    // 2. Profile B=128 prefill @ pos=16384 (mid-32k)
+    let p_pre16k = engine.profile_batch_prefill(&toks128, 16384, &pt, false)?;
+    // 3. Profile B=29 warm-prefix delta @ pos=32768
+    let p_warm32k = engine.profile_batch_prefill(&toks128[..29], 32768, &pt, true)?;
+    // 4. Profile C=4 batched decode @ pos=4096 (shared prefix!)
+    let pt_refs: Vec<&[u32]> = vec![&pt[..300]; 4];
+    let p_c4 = engine.profile_batch_decode(&[100, 200, 300, 400], &[4096, 4097, 4098, 4099], &pt_refs)?;
+    // 5. Profile C=1 decode @ pos=32768 (Split-KV GQA!)
+    let p_c1_32k = engine.profile_token(500, 32768)?;
+
+    for (label, p, ntok) in [
+        ("Prefill B=128 @ 4k", p_pre4k, 128.0),
+        ("Prefill B=128 @ 16k", p_pre16k, 128.0),
+        ("Warm Delta B=29 @ 32k", p_warm32k, 29.0),
+        ("Decode C=4 @ 4k", p_c4, 4.0),
+        ("Decode C=1 @ 32k", p_c1_32k, 1.0),
+    ] {
+        println!(
+            "\n=== {label}: total={:.2} ms ({:.1} tok/s) ===",
+            p.total_gpu_ms,
+            ntok * 1000.0 / p.total_gpu_ms.max(1e-6)
+        );
+        for (name, ms) in [
+            ("qkv_proj", p.qkv_proj_ms),
+            ("qk_rope_kv", p.qk_rope_kv_ms),
+            ("gqa_attn", p.gqa_attn_ms),
+            ("o_proj", p.o_proj_ms),
+            ("rms_norm", p.rms_norm_ms),
+            ("router_q8", p.router_q8_ms),
+            ("moe_gate_up", p.moe_gate_up_ms),
+            ("moe_down", p.moe_down_ms),
+            ("lm_head", p.lm_head_ms),
+            ("argmax", p.argmax_ms),
+        ] {
+            println!("  {:14}: {:7.2} ms ({:5.1}%)", name, ms, 100.0 * ms / p.total_gpu_ms.max(1e-6));
+        }
+    }
+    Ok(())
+}
+
 fn cmd_profile(json_mode: bool) -> Result<()> {
     let cwd = env::current_dir()?;
     let (mut engine, _) = loader::load_qwen3_engine(Path::new(&cwd), 2048)?;
@@ -318,4 +421,167 @@ fn cmd_bench(json_mode: bool, decode_tokens: usize, max_seq_len: u32) -> Result<
         );
     }
     Ok(())
+}
+
+fn cmd_generate(
+    prompt: &str,
+    system: Option<&str>,
+    max_tokens: usize,
+    temperature: f32,
+    max_seq_len: u32,
+) -> Result<()> {
+    let cwd = env::current_dir()?;
+    let tokenizer = Qwen3Tokenizer::from_repo_root(Path::new(&cwd))?;
+    let (mut engine, timings) = loader::load_qwen3_engine(Path::new(&cwd), max_seq_len)?;
+
+    let mut messages = Vec::new();
+    if let Some(sys) = system {
+        messages.push(ChatMessage {
+            role: "system".into(),
+            content: Some(MessageContent::Text(sys.into())),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        });
+    }
+    messages.push(ChatMessage {
+        role: "user".into(),
+        content: Some(MessageContent::Text(prompt.into())),
+        tool_calls: None,
+        tool_call_id: None,
+        name: None,
+    });
+    let rendered = render_qwen3_chat_template(&messages, &[], true);
+    let prompt_ids = tokenizer.encode(&rendered)?;
+
+    let total_blocks = ((prompt_ids.len() + max_tokens) + 15) / 16;
+    let pt: Vec<u32> = (0..total_blocks as u32).collect();
+
+    let t0 = Instant::now();
+    let mut pos = 0u32;
+    let mut next_tok = 0u32;
+    let mut sampler = TokenSampler::new(SamplingParams {
+        temperature,
+        top_p: tokenizer.defaults().top_p,
+        top_k: tokenizer.defaults().top_k,
+        repetition_penalty: if temperature <= 1e-6 { 1.0 } else { tokenizer.defaults().repetition_penalty },
+        seed: None,
+    });
+    let mut history = prompt_ids.clone();
+
+    for chunk in prompt_ids.chunks(studio_metal::qwen3::Q3_MAX_BATCH_TOKENS) {
+        let is_last = (pos as usize) + chunk.len() == prompt_ids.len();
+        let out = engine.prefill_chunk_paged(chunk, pos, &pt, is_last)?;
+        pos += chunk.len() as u32;
+        if is_last {
+            next_tok = if sampler.is_greedy() {
+                out.next_token_ids[0]
+            } else {
+                sampler.sample(engine.batch_logits(0), &history[history.len().saturating_sub(64)..])
+            };
+        }
+    }
+    let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let mut dec = tokenizer.stream_decoder();
+    let mut stdout = io::stdout();
+    let t_dec = Instant::now();
+    let mut gen_count = 0usize;
+
+    for step in 0..max_tokens {
+        if tokenizer.is_eos(next_tok) {
+            break;
+        }
+        gen_count += 1;
+        history.push(next_tok);
+        let piece = dec.push(next_tok)?;
+        if !piece.is_empty() {
+            stdout.write_all(piece.as_bytes())?;
+            stdout.flush()?;
+        }
+        if step + 1 >= max_tokens {
+            break;
+        }
+        let out = engine.forward_token_paged(next_tok, pos, &pt, true)?;
+        pos += 1;
+        next_tok = if sampler.is_greedy() {
+            out.next_token_id
+        } else {
+            sampler.sample(engine.logits(), &history[history.len().saturating_sub(64)..])
+        };
+    }
+    let tail = dec.flush()?;
+    if !tail.is_empty() {
+        stdout.write_all(tail.as_bytes())?;
+    }
+    println!();
+
+    let dec_s = t_dec.elapsed().as_secs_f64();
+    let dec_tps = if gen_count > 1 && dec_s > 0.0 {
+        ((gen_count - 1) as f64) / dec_s
+    } else {
+        0.0
+    };
+    eprintln!(
+        "[studio generate] load={:.2}s | prompt={} tok | gen={} tok | TTFT={:.1} ms | decode={:.1} tok/s",
+        timings.total_cold_load_ms / 1000.0,
+        prompt_ids.len(),
+        gen_count,
+        ttft_ms,
+        dec_tps
+    );
+    Ok(())
+}
+
+fn cmd_serve(host: &str, port: u16, max_seq_len: u32) -> Result<()> {
+    if (max_seq_len as usize) < MIN_CONTEXT_FLOOR || (max_seq_len as usize) > MAX_CONTEXT_SUPPORTED
+    {
+        bail!(
+            "--max-seq-len must be in {}..={} (got {}); strict 128k context floor enforced",
+            MIN_CONTEXT_FLOOR,
+            MAX_CONTEXT_SUPPORTED,
+            max_seq_len
+        );
+    }
+
+    let cwd = env::current_dir()?;
+    let ckpt = Qwen3MappedCheckpoint::open_from_repo_root(Path::new(&cwd))?;
+    let snapshot = ckpt.inspection().resolved_snapshot;
+    drop(ckpt);
+
+    let tokenizer = Arc::new(Qwen3Tokenizer::from_repo_root(Path::new(&cwd))?);
+    let (mut engine, timings) = loader::load_qwen3_engine(Path::new(&cwd), max_seq_len)?;
+
+    // Short GPU clock warmup before accepting live traffic.
+    for i in 0..4u32 {
+        let _ = engine.forward_token(100 + i, i, true, false)?;
+    }
+
+    let num_blocks = engine.num_kv_blocks();
+    let scheduler = spawn_scheduler(engine, tokenizer.clone());
+    let addr: SocketAddr = format!("{host}:{port}").parse()?;
+
+    eprintln!(
+        "[studio serve] Mac16,9 Metal 4 engine ready in {:.2}s (pack={:.0} ms)",
+        timings.total_cold_load_ms / 1000.0,
+        timings.parallel_pack_ms
+    );
+    eprintln!(
+        "[studio serve] Model: {SERVED_MODEL_ID} (snapshot {snapshot}) | KV: strict 16-bit bfloat16 ({num_blocks} x 16-tok blocks = {max_seq_len} ctx)"
+    );
+    eprintln!(
+        "[studio serve] Listening on http://{addr}  (GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions)"
+    );
+
+    let state = AppState {
+        scheduler,
+        tokenizer,
+        model_snapshot: snapshot,
+        max_seq_len,
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(serve_http(addr, state))
 }

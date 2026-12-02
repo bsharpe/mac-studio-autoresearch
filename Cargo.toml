@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/studio-metal",
     "crates/studio-model",
+    "crates/studio-serve",
     "crates/studio-cli",
 ]
 
