@@ -1,0 +1,15 @@
+[package]
+name = "studio-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "studio"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+studio-metal = { path = "../studio-metal" }
+studio-model = { path = "../studio-model" }

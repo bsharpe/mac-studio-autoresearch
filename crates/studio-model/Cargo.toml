@@ -1,0 +1,10 @@
+[package]
+name = "studio-model"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+memmap2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

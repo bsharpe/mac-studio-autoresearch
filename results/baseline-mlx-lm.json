@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-02T18:51:29.620763+00:00",
+  "engine": "mlx-lm",
+  "versions": {
+    "mlx": "0.32.5",
+    "mlx_lm": "0.32.2",
+    "python": "3.12.16"
+  },
+  "hardware": {
+    "model": "Mac16,9",
+    "device_name": "Apple M4 Max",
+    "architecture": "applegpu_g16s",
+    "memory_gib": 64.0,
+    "max_recommended_working_set_gib": 51.84,
+    "iogpu_wired_limit_mb": "0"
+  },
+  "model": {
+    "symlink": "models/qwen3-coder-30b-a3b-4bit",
+    "snapshot": "604160511eb5f82a34195958438deb4a3005153e"
+  },
+  "cold_load": {
+    "load_s": 2.906,
+    "active_memory_gib": 16.001
+  },
+  "single_stream_short": {
+    "prompt_tokens": 57,
+    "generation_tokens": 256,
+    "prompt_tps": 230.72244828786734,
+    "generation_tps": 136.9816926780521,
+    "ttft_ms": 247.55,
+    "wall_s": 2.118,
+    "peak_memory_gib": 16.155
+  },
+  "context_32k": {
+    "kv_dtype": "mlx.core.bfloat16",
+    "kv_offset_after_prefill": 32769,
+    "cold_prefill": {
+      "prompt_tokens": 32768,
+      "generation_tokens": 1,
+      "prompt_tps": 692.9004215497142,
+      "generation_tps": 11374.493866507413,
+      "ttft_ms": 47292.1,
+      "wall_s": 47.293,
+      "peak_memory_gib": 19.623
+    },
+    "warm_turn": {
+      "prompt_tokens": 29,
+      "generation_tokens": 128,
+      "prompt_tps": 100.66074511313083,
+      "generation_tps": 59.1682264774104,
+      "ttft_ms": 288.67,
+      "wall_s": 2.454,
+      "peak_memory_gib": 19.094
+    }
+  },
+  "concurrent_c4_4k": {
+    "concurrency": 4,
+    "prompt_tokens_total": 16457,
+    "generation_tokens_total": 1024,
+    "prompt_tps": 1549.14,
+    "generation_tps_aggregate": 183.25,
+    "generation_tps_per_stream": 45.81,
+    "wall_s": 16.214,
+    "peak_memory_gib": 20.22
+  },
+  "coding_correctness": {
+    "passed": 6,
+    "total": 6,
+    "ok": true,
+    "error": null,
+    "generation_tps": 134.63691825771207,
+    "generation_tokens": 396,
+    "ttft_ms": 146.0
+  }
+}

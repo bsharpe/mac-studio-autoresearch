@@ -1,0 +1,19 @@
+# Build artifacts
+/target
+**/*.air
+**/*.metallib
+**/*.profraw
+
+# Python virtualenvs & caches
+/.venv
+__pycache__/
+*.py[cod]
+
+# Model checkpoints & symlinks (only layout/docs belong in Git)
+/models/*
+!/models/README.md
+
+# Local profiling traces & scratch
+*.trace
+/results/*.tmp.*
+.DS_Store

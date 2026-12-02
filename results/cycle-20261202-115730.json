@@ -1,0 +1,119 @@
+{
+  "schema_version": 1,
+  "timestamp": "20261202-115730",
+  "timestamp_unix": 1796237854,
+  "mode": "metal4-bootstrap-cycle",
+  "is_real_model": false,
+  "deadline_seconds": 300,
+  "elapsed_seconds": 4,
+  "timed_out": false,
+  "exit_code": 0,
+  "failure": null,
+  "hardware": {
+    "expected_model": "Mac16,9",
+    "observed_model": "Mac16,9",
+    "iogpu_wired_limit_mb": "0"
+  },
+  "revision": {
+    "git_sha": "HEAD",
+    "git_short_sha": null,
+    "git_dirty": true,
+    "model_symlink": "models/qwen3-coder-30b-a3b-4bit",
+    "model_snapshot": "604160511eb5f82a34195958438deb4a3005153e"
+  },
+  "stages": {
+    "build": "pass",
+    "unit_tests": "pass",
+    "metal4_probe": "pass",
+    "model_inspect": "pass"
+  },
+  "metal4_probe": {
+    "device": {
+      "hw_model": "Mac16,9",
+      "device_name": "Apple M4 Max",
+      "architecture_name": "applegpu_g16s",
+      "recommended_max_working_set_bytes": 55662788608,
+      "recommended_max_working_set_gib": 51.84001159667969,
+      "max_buffer_length_bytes": 41747087360,
+      "current_allocated_bytes": 491520,
+      "has_unified_memory": true,
+      "supports_metal4": true
+    },
+    "vec_add": {
+      "count": 1048576,
+      "gpu_feedback_ms": 0.22637499932898208,
+      "host_wall_ms": 3.7430000007152557,
+      "counter_start_ticks": 1399808115879,
+      "counter_end_ticks": 1399808121312,
+      "counter_delta_ticks": 5433,
+      "max_abs_error": 0.0,
+      "passed": true
+    },
+    "dequant4_gemv_4096x2048": {
+      "out_rows": 4096,
+      "in_cols": 2048,
+      "max_abs_error": 0.0000012718586219762074,
+      "gpu_feedback_ms": 0.028875001589767635,
+      "host_wall_ms": 0.5720000043511391,
+      "counter_delta_ticks": 693,
+      "effective_gbps": 164.2655493976085,
+      "passed": true
+    },
+    "bandwidth_256mib": {
+      "buffer_bytes": 268435456,
+      "iters": 8,
+      "gpu_feedback_ms": 5.88945833442267,
+      "host_wall_ms": 6.527000002563,
+      "counter_delta_ticks": 108573,
+      "bandwidth_gbps": 410.2107472056387,
+      "pct_of_peak_546gbps": 75.13017348088621
+    }
+  },
+  "model_inspection": {
+    "symlink_path": "models/qwen3-coder-30b-a3b-4bit",
+    "resolved_snapshot": "604160511eb5f82a34195958438deb4a3005153e",
+    "config": {
+      "architectures": [
+        "Qwen3MoeForCausalLM"
+      ],
+      "model_type": "qwen3_moe",
+      "hidden_size": 2048,
+      "num_hidden_layers": 48,
+      "num_attention_heads": 32,
+      "num_key_value_heads": 4,
+      "head_dim": 128,
+      "num_experts": 128,
+      "num_experts_per_tok": 8,
+      "moe_intermediate_size": 768,
+      "vocab_size": 151936,
+      "max_position_embeddings": 262144,
+      "rms_norm_eps": 0.000001,
+      "rope_theta": 10000000.0,
+      "use_qk_norm": true,
+      "norm_topk_prob": true,
+      "tie_word_embeddings": false,
+      "quantization": {
+        "group_size": 64,
+        "bits": 4
+      }
+    },
+    "shard_count": 4,
+    "tensor_count": 1351,
+    "mmap_load_ms": 1.026417,
+    "memory_budget": {
+      "weight_bytes": 17181071994,
+      "weight_gib": 16.001120204105973,
+      "kv_bytes_per_token_fp16": 98304,
+      "kv_128k_gib": 12.0,
+      "kv_256k_gib": 24.0,
+      "total_128k_gib": 28.001120204105973,
+      "total_256k_gib": 40.00112020410597,
+      "active_decode_weight_bytes_per_token": 1717223424,
+      "active_decode_weight_gb_per_token": 1.717223424,
+      "roofline_short_decode_tps": 317.95513173712686
+    },
+    "context_floor": 131072,
+    "context_max": 262144,
+    "kv_precision": "FP16/BF16 (strict 16-bit unquantized)"
+  }
+}
