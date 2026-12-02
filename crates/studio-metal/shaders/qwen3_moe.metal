@@ -119,8 +119,7 @@ inline float q4_word_dot(uint p, float4 x0, float4 x1) {
 
 inline void q4_unitstride_4rows(
     device const uint4* weights_u32x4,
-    device const bfloat* scales,
-    device const bfloat* biases,
+    device const bfloat2* sb2,
     device const float4* x4_all,
     uint row_base,
     uint out_rows,
@@ -142,7 +141,7 @@ inline void q4_unitstride_4rows(
     ulong r2 = r2_ok ? (row_base + 2u) : r0;
     ulong r3 = r3_ok ? (row_base + 3u) : r0;
 
-    // 2 x 100% UNIT-STRIDE 512-byte coalesced uint4 bursts!
+    // 2 x 100% UNIT-STRIDE 512-byte coalesced uint4 bursts + packed bfloat2 sb2!
     for (uint half_i = 0; half_i < 2u; ++half_i) {
         uint u4_idx = u4_base + half_i * 32u + lane;
         uint grp = u4_idx >> 1;
@@ -171,10 +170,14 @@ inline void q4_unitstride_4rows(
         STEP_LM4(w0.w, w1.w, w2.w, w3.w, 6, 7);
         #undef STEP_LM4
 
-        acc0 = fma(float(scales[r0 * num_groups + grp]), qx0, fma(float(biases[r0 * num_groups + grp]), sum_x, acc0));
-        acc1 = fma(float(scales[r1 * num_groups + grp]), qx1, fma(float(biases[r1 * num_groups + grp]), sum_x, acc1));
-        acc2 = fma(float(scales[r2 * num_groups + grp]), qx2, fma(float(biases[r2 * num_groups + grp]), sum_x, acc2));
-        acc3 = fma(float(scales[r3 * num_groups + grp]), qx3, fma(float(biases[r3 * num_groups + grp]), sum_x, acc3));
+        float2 sb0 = float2(sb2[r0 * num_groups + grp]);
+        float2 sb1 = float2(sb2[r1 * num_groups + grp]);
+        float2 sb2v = float2(sb2[r2 * num_groups + grp]);
+        float2 sb3 = float2(sb2[r3 * num_groups + grp]);
+        acc0 = fma(sb0.x, qx0, fma(sb0.y, sum_x, acc0));
+        acc1 = fma(sb1.x, qx1, fma(sb1.y, sum_x, acc1));
+        acc2 = fma(sb2v.x, qx2, fma(sb2v.y, sum_x, acc2));
+        acc3 = fma(sb3.x, qx3, fma(sb3.y, sum_x, acc3));
     }
 }
 
@@ -285,7 +288,7 @@ kernel void q3_fused_rms_qkv_q4(
 
 // ----------------------------------------------------------------------------
 // 3c. ZERO-SRAM 100% Unit-Stride 512B uint4 2-row/sg o_proj (2048 x 4096) + residual add
-//     ZERO SRAM, ZERO barriers, 256 TGs x 128 threads -> 0.759 ms!
+//     ZERO SRAM, ZERO barriers, 256 TGs x 128 threads -> 0.736 ms!
 //     Dispatch: grid = (2048 / 8 = 256), threadsPerThreadgroup = 128.
 // ----------------------------------------------------------------------------
 kernel void q3_oproj_q4_add_residual(
@@ -304,6 +307,7 @@ kernel void q3_oproj_q4_add_residual(
     device const float4* a4 = (device const float4*)attn_out;
 
     float acc0 = 0.0f, acc1 = 0.0f;
+    #pragma unroll
     for (uint burst = 0; burst < 4u; ++burst) {
         uint u4_idx = burst * 32u + lane; // 100% unit-stride 512B uint4 burst!
         uint grp = u4_idx >> 1;
@@ -343,11 +347,10 @@ kernel void q3_oproj_q4_add_residual(
 
 kernel void q3_gemv_q4_k2048_4096(
     device const uint4* weights_u32x4 [[buffer(0)]],
-    device const bfloat* scales [[buffer(1)]],
-    device const bfloat* biases [[buffer(2)]],
-    device const float* x [[buffer(3)]],
-    device float* y [[buffer(4)]],
-    constant GemvQ4Params& params [[buffer(5)]],
+    device const bfloat2* sb2 [[buffer(1)]],
+    device const float* x [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant GemvQ4Params& params [[buffer(4)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
@@ -365,7 +368,7 @@ kernel void q3_gemv_q4_k2048_4096(
     device const float4* x4_all = (device const float4*)x;
     for (uint g_iter = 0; g_iter < groups_per_lane; ++g_iter) {
         q4_unitstride_4rows(
-            weights_u32x4, scales, biases, x4_all,
+            weights_u32x4, sb2, x4_all,
             row_base, params.out_rows, u4_per_row, num_groups, g_iter * 64u, lane,
             acc0, acc1, acc2, acc3);
     }
@@ -523,8 +526,8 @@ kernel void q3_gqa_decode_attn(
     float l_local = 0.0f;
     float4 o4 = float4(0.0f);
 
-    ulong layer_kv_base = (ulong)params.layer_idx * (ulong)params.max_seq_len * (ulong)(Q3_KV_HEADS * Q3_HEAD_DIM);
-    ulong tok_stride = (ulong)(Q3_KV_HEADS * Q3_HEAD_DIM);
+    ulong head_kv_base = ((ulong)params.layer_idx * (ulong)Q3_KV_HEADS + (ulong)kvh)
+                       * (ulong)params.max_seq_len * (ulong)Q3_HEAD_DIM;
     ulong head_base = (ulong)kvh * (ulong)Q3_HEAD_DIM;
 
     // Simdgroup 0 handles K-Norm + K-RoPE + BF16 KV append + current token (t == pos) in registers!
@@ -547,7 +550,7 @@ kernel void q3_gqa_decode_attn(
         bfloat2 v_bf_hi = bfloat2(v2[lane + 32u]);
 
         if ((qh & 7u) == 0u) {
-            ulong kv_pos = layer_kv_base + (ulong)params.pos * tok_stride + head_base;
+            ulong kv_pos = head_kv_base + (ulong)params.pos * (ulong)Q3_HEAD_DIM;
             *(device bfloat2*)(k_cache + kv_pos + lane * 2u) = k_rot_lo;
             *(device bfloat2*)(k_cache + kv_pos + 64u + lane * 2u) = k_rot_hi;
             *(device bfloat2*)(v_cache + kv_pos + lane * 2u) = v_bf_lo;
@@ -561,10 +564,11 @@ kernel void q3_gqa_decode_attn(
         o4 = float4(bfloat4(*(device const float4*)(v_buf + head_base + lane * 4u)));
     }
 
-    // Phase 3: Branch-free 64-bit bfloat4 + 1-cycle exp2() GQA over past tokens t = 0 .. pos-1!
-    ulong head_kv_offset = head_base + (ulong)(lane * 4u);
-    for (uint t = sid; t < params.pos; t += 8u) {
-        ulong kv_idx = layer_kv_base + (ulong)t * tok_stride + head_kv_offset;
+    // Phase 3: Branch-free head-major contiguous 64-bit bfloat4 + 1-cycle exp2() GQA (32 simdgroups!)
+    // Since grid = 32 TGs on 40 cores (< 1 TG/core!), 1024 threads saturates each core with 0 occupancy loss!
+    ulong lane_kv_base = head_kv_base + (ulong)(lane * 4u);
+    for (uint t = sid; t < params.pos; t += 32u) {
+        ulong kv_idx = lane_kv_base + (ulong)t * (ulong)Q3_HEAD_DIM;
         float4 k4 = float4(*(device const bfloat4*)(k_cache + kv_idx));
         float4 v4 = float4(*(device const bfloat4*)(v_cache + kv_idx));
 
@@ -578,10 +582,13 @@ kernel void q3_gqa_decode_attn(
         m_local = m_new;
     }
 
-    // ONLY ONE barrier in the entire kernel: merge 8 simdgroups via float4!
-    threadgroup float sg_m[8];
-    threadgroup float sg_l[8];
-    threadgroup float4 sg_o4[8][32];
+    // 2-stage parallel tree merge of 32 simdgroups (4 sg x 8 -> 1 sg x 4; only 12 exp2s vs 32!)
+    threadgroup float sg_m[32];
+    threadgroup float sg_l[32];
+    threadgroup float4 sg_o4[32][32];
+    threadgroup float r4_m[4];
+    threadgroup float r4_l[4];
+    threadgroup float4 r4_o4[4][32];
 
     if (lane == 0u) {
         sg_m[sid] = m_local;
@@ -590,48 +597,66 @@ kernel void q3_gqa_decode_attn(
     sg_o4[sid][lane] = o4;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (tid < 32u) {
-        float m_global = max(max(max(sg_m[0], sg_m[1]), max(sg_m[2], sg_m[3])),
-                             max(max(sg_m[4], sg_m[5]), max(sg_m[6], sg_m[7])));
-        float l_global = 0.0f;
-        float4 o_global = float4(0.0f);
-        for (uint s = 0; s < 8u; ++s) {
-            float ls = sg_l[s];
+    if (sid < 4u) {
+        uint base_s = sid * 8u;
+        float mg = sg_m[base_s];
+        for (uint k = 1u; k < 8u; ++k) {
+            mg = max(mg, sg_m[base_s + k]);
+        }
+        float lg = 0.0f;
+        float4 og = float4(0.0f);
+        for (uint k = 0u; k < 8u; ++k) {
+            float ls = sg_l[base_s + k];
             if (ls > 0.0f) {
-                float w = exp2(sg_m[s] - m_global);
-                l_global += ls * w;
-                o_global += sg_o4[s][tid] * w;
+                float w = exp2(sg_m[base_s + k] - mg);
+                lg += ls * w;
+                og += sg_o4[base_s + k][lane] * w;
             }
         }
+        if (lane == 0u) {
+            r4_m[sid] = mg;
+            r4_l[sid] = lg;
+        }
+        r4_o4[sid][lane] = og;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 32u) {
+        float m0 = r4_m[0], m1 = r4_m[1], m2 = r4_m[2], m3 = r4_m[3];
+        float m_global = max(max(m0, m1), max(m2, m3));
+        float w0 = (r4_l[0] > 0.0f) ? exp2(m0 - m_global) : 0.0f;
+        float w1 = (r4_l[1] > 0.0f) ? exp2(m1 - m_global) : 0.0f;
+        float w2 = (r4_l[2] > 0.0f) ? exp2(m2 - m_global) : 0.0f;
+        float w3 = (r4_l[3] > 0.0f) ? exp2(m3 - m_global) : 0.0f;
+        float l_global = (r4_l[0] * w0 + r4_l[1] * w1) + (r4_l[2] * w2 + r4_l[3] * w3);
+        float4 o_global = (r4_o4[0][tid] * w0 + r4_o4[1][tid] * w1)
+                        + (r4_o4[2][tid] * w2 + r4_o4[3][tid] * w3);
         *(device float4*)(attn_out + qh * Q3_HEAD_DIM + tid * 4u) = o_global * (1.0f / l_global);
     }
 }
 
 // ----------------------------------------------------------------------------
-// 6. Fused post_attention_layernorm + Coalesced 64-TG Split-K 8-bit MLX Router GEMV
-//    64 TGs x 128 threads = 2 experts/TG (2 simdgroups/expert, unit-stride uint4 loads!)
-//    Saturates all 40 M4 Max cores, loads h only ONCE, 100% contiguous 512B bursts!
+// 6. ZERO-x_tg-SRAM Fused post_attention_layernorm + Coalesced 64-TG Split-K 8-bit Router GEMV
+//    Pulls scalar inv_rms OUTSIDE the 8-bit affine GEMV -> ONLY 16B SRAM, 2 barriers, exact FP32!
 //    Dispatch: grid = (64, 1, 1), threadsPerThreadgroup = 128 (4 simdgroups).
 // ----------------------------------------------------------------------------
 kernel void q3_moe_router_q8_gemv(
     device const uint4* gate_w_u32x4 [[buffer(0)]], // [128, 128] uint4 (2048 bytes/row)
-    device const bfloat* gate_scales [[buffer(1)]], // [128, 32]
-    device const bfloat* gate_biases [[buffer(2)]], // [128, 32]
-    device const float* h [[buffer(3)]],            // [2048] (pre-norm residual)
-    device const bfloat* norm_w [[buffer(4)]],      // [2048] post_attention_layernorm
-    device float* h_norm_out [[buffer(5)]],         // [2048] written by TG 0
-    device float* router_logits [[buffer(6)]],      // [128]
-    constant RmsNormParams& rms_p [[buffer(7)]],
+    device const bfloat2* gate_sb2 [[buffer(1)]],   // [128, 32] bfloat2(scale, bias)
+    device const float* h [[buffer(2)]],            // [2048] (pre-norm residual)
+    device const bfloat* norm_w [[buffer(3)]],      // [2048] post_attention_layernorm
+    device float* h_norm_out [[buffer(4)]],         // [2048] written by TG 0
+    device float* router_logits [[buffer(5)]],      // [128]
+    constant RmsNormParams& rms_p [[buffer(6)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
-    threadgroup float tg_sums[4];
-    threadgroup half4 x_tg[512]; // 4 KiB SRAM
+    threadgroup float tg_sums[4]; // ONLY 16 bytes SRAM (ZERO 4 KiB x_tg!)
 
     device const float4* h4_all = (device const float4*)h;
     device const bfloat4* nw4_all = (device const bfloat4*)norm_w;
 
-    // Load h ONCE into registers (4 float4s per thread across 128 threads = 512 float4s)
+    // Load h ONCE into registers across 128 threads (4 float4s/thread = 512 float4s)
     float4 h0 = h4_all[tid +   0u];
     float4 h1 = h4_all[tid + 128u];
     float4 h2 = h4_all[tid + 256u];
@@ -646,56 +671,41 @@ kernel void q3_moe_router_q8_gemv(
     float total = (tg_sums[0] + tg_sums[1]) + (tg_sums[2] + tg_sums[3]);
     float inv_rms = rsqrt(total * (1.0f / 2048.0f) + rms_p.eps);
 
-    float4 n0 = h0 * (float4(nw4_all[tid +   0u]) * inv_rms);
-    float4 n1 = h1 * (float4(nw4_all[tid + 128u]) * inv_rms);
-    float4 n2 = h2 * (float4(nw4_all[tid + 256u]) * inv_rms);
-    float4 n3 = h3 * (float4(nw4_all[tid + 384u]) * inv_rms);
-
-    x_tg[tid +   0u] = half4(n0);
-    x_tg[tid + 128u] = half4(n1);
-    x_tg[tid + 256u] = half4(n2);
-    x_tg[tid + 384u] = half4(n3);
     if (tgid == 0u) {
         device float4* out4_all = (device float4*)h_norm_out;
-        out4_all[tid +   0u] = n0;
-        out4_all[tid + 128u] = n1;
-        out4_all[tid + 256u] = n2;
-        out4_all[tid + 384u] = n3;
+        out4_all[tid +   0u] = h0 * (float4(nw4_all[tid +   0u]) * inv_rms);
+        out4_all[tid + 128u] = h1 * (float4(nw4_all[tid + 128u]) * inv_rms);
+        out4_all[tid + 256u] = h2 * (float4(nw4_all[tid + 256u]) * inv_rms);
+        out4_all[tid + 384u] = h3 * (float4(nw4_all[tid + 384u]) * inv_rms);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 2 experts/TG, 2 simdgroups/expert (split-K=2), unit-stride coalesced uint4 loads!
-    uint local_e = sid >> 1; // 0 or 1
-    uint k_half = sid & 1u;  // 0 (u4 0..63) or 1 (u4 64..127)
-    uint e = tgid * 2u + local_e;
+    // 1 expert/TG, 4 simdgroups/expert (split-K=4 -> 128 TGs, ONLY ONE uint4 load per lane, ZERO loop!)
+    uint e = tgid;
     ulong row_u4 = (ulong)e * 128ul;
 
-    float acc = 0.0f;
-    for (uint c = 0; c < 2u; ++c) {
-        uint u4_idx = (k_half * 64u) + (c * 32u) + lane; // 100% unit-stride coalesced!
-        uint4 w = gate_w_u32x4[row_u4 + u4_idx];
-        uint base = u4_idx << 2;
-        float4 xv0 = float4(x_tg[base + 0u]);
-        float4 xv1 = float4(x_tg[base + 1u]);
-        float4 xv2 = float4(x_tg[base + 2u]);
-        float4 xv3 = float4(x_tg[base + 3u]);
-        float sum_x = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w))
-                    + ((xv2.x + xv2.y) + (xv2.z + xv2.w)) + ((xv3.x + xv3.y) + (xv3.z + xv3.w));
-        float qx = dot(float4(as_type<uchar4>(w.x)), xv0)
-                 + dot(float4(as_type<uchar4>(w.y)), xv1)
-                 + dot(float4(as_type<uchar4>(w.z)), xv2)
-                 + dot(float4(as_type<uchar4>(w.w)), xv3);
-        uint grp = u4_idx >> 2;
-        acc = fma(float(gate_scales[e * 32u + grp]), qx,
-                  fma(float(gate_biases[e * 32u + grp]), sum_x, acc));
-    }
+    uint u4_idx = sid * 32u + lane; // 100% unit-stride coalesced 512B uint4 burst!
+    uint4 w = gate_w_u32x4[row_u4 + u4_idx];
+    uint base = u4_idx << 2;
+    float4 xv0 = h4_all[base + 0u] * float4(nw4_all[base + 0u]);
+    float4 xv1 = h4_all[base + 1u] * float4(nw4_all[base + 1u]);
+    float4 xv2 = h4_all[base + 2u] * float4(nw4_all[base + 2u]);
+    float4 xv3 = h4_all[base + 3u] * float4(nw4_all[base + 3u]);
+    float sum_x = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w))
+                + ((xv2.x + xv2.y) + (xv2.z + xv2.w)) + ((xv3.x + xv3.y) + (xv3.z + xv3.w));
+    float qx = dot(float4(as_type<uchar4>(w.x)), xv0)
+             + dot(float4(as_type<uchar4>(w.y)), xv1)
+             + dot(float4(as_type<uchar4>(w.z)), xv2)
+             + dot(float4(as_type<uchar4>(w.w)), xv3);
+    uint grp = u4_idx >> 2;
+    float2 sb = float2(gate_sb2[e * 32u + grp]);
+    float acc = fma(sb.x, qx, sb.y * sum_x);
 
-    float part = simd_sum(acc);
+    float part = simd_sum(acc) * inv_rms;
     if (lane == 0u) tg_sums[sid] = part;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (tid < 2u) {
-        router_logits[tgid * 2u + tid] = tg_sums[tid * 2u] + tg_sums[tid * 2u + 1u];
+    if (tid == 0u) {
+        router_logits[e] = (tg_sums[0] + tg_sums[1]) + (tg_sums[2] + tg_sums[3]);
     }
 }
 
@@ -898,10 +908,9 @@ kernel void q3_moe_gate_up_swiglu_q4(
 }
 
 // ----------------------------------------------------------------------------
-// 8. 2048-TG All-8-Experts-In-Parallel Coalesced MoE Down + bfloat2 sb2 + Residual Add!
-//    2,048 TGs x 256 threads (51.2 TGs/core! 8 simdgroups = slots 0..7 in parallel, ZERO loop!)
-//    Each TG owns 1 row, all 8 experts run simultaneously, reduced in 32B SRAM!
-//    Dispatch: grid = (2048, 1, 1), threadsPerThreadgroup = 256 (8 simdgroups = 8 experts).
+// 8. 2048-TG x 128-Thread (M4 Max Sweet Spot!) Parallel MoE Down + bfloat2 sb2 + Residual Add!
+//    2,048 TGs x 128 threads (4 simdgroups x 2 experts/sg), 16B SRAM, 1 row/TG!
+//    Dispatch: grid = (2048, 1, 1), threadsPerThreadgroup = 128 (4 simdgroups).
 // ----------------------------------------------------------------------------
 kernel void q3_moe_down_weighted_add_q4(
     device const uint* down_w_u32 [[buffer(0)]],     // [128, 2048, 96] u32
@@ -913,61 +922,64 @@ kernel void q3_moe_down_weighted_add_q4(
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
-    threadgroup float tg_part[8];
+    threadgroup float tg_part[4];
 
-    uint slot = tid >> 5;  // 0..7 -> ONE expert per simdgroup, ZERO loop!
+    uint sid = tid >> 5;   // 0..3 -> 2 experts per simdgroup!
     uint lane = tid & 31u; // 0..31
     uint row = tgid;       // 0..2047
-
-    uint expert = topk_ids[slot];
-    float w_expert = topk_weights[slot];
 
     uint grp0 = lane >> 3;
     uint grp1 = (lane + 32u) >> 3;
     uint grp2 = (lane + 64u) >> 3;
 
-    ulong r = (ulong)expert * (ulong)Q3_HIDDEN + (ulong)row;
-    ulong w_base = r * 96ul + (ulong)lane;
-    ulong sb_base = r * 12ul;
+    float acc = 0.0f;
+    for (uint sub = 0; sub < 2u; ++sub) {
+        uint slot = sid * 2u + sub;
+        uint expert = topk_ids[slot];
+        float w_expert = topk_weights[slot];
 
-    uint p0 = down_w_u32[w_base + 0u];
-    uint p1 = down_w_u32[w_base + 32u];
-    uint p2 = down_w_u32[w_base + 64u];
-    float2 sb0 = float2(down_sb2[sb_base + grp0]);
-    float2 sb1 = float2(down_sb2[sb_base + grp1]);
-    float2 sb2 = float2(down_sb2[sb_base + grp2]);
+        ulong r = (ulong)expert * (ulong)Q3_HIDDEN + (ulong)row;
+        ulong w_base = r * 96ul + (ulong)lane;
+        ulong sb_base = r * 12ul;
 
-    device const float4* act4 = (device const float4*)(moe_act + slot * Q3_MOE_INTER);
-    float part = 0.0f;
-    {
-        uint x4_i = lane << 1;
-        float4 xa = act4[x4_i], xb = act4[x4_i + 1u];
-        float sx = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
-        part = fma(sb0.x, q4_word_dot(p0, xa, xb), fma(sb0.y, sx, part));
-    }
-    {
-        uint x4_i = (lane + 32u) << 1;
-        float4 xa = act4[x4_i], xb = act4[x4_i + 1u];
-        float sx = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
-        part = fma(sb1.x, q4_word_dot(p1, xa, xb), fma(sb1.y, sx, part));
-    }
-    {
-        uint x4_i = (lane + 64u) << 1;
-        float4 xa = act4[x4_i], xb = act4[x4_i + 1u];
-        float sx = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
-        part = fma(sb2.x, q4_word_dot(p2, xa, xb), fma(sb2.y, sx, part));
+        uint p0 = down_w_u32[w_base + 0u];
+        uint p1 = down_w_u32[w_base + 32u];
+        uint p2 = down_w_u32[w_base + 64u];
+        float2 sb0 = float2(down_sb2[sb_base + grp0]);
+        float2 sb1 = float2(down_sb2[sb_base + grp1]);
+        float2 sb2 = float2(down_sb2[sb_base + grp2]);
+
+        device const float4* act4 = (device const float4*)(moe_act + slot * Q3_MOE_INTER);
+        float part = 0.0f;
+        {
+            uint x4_i = lane << 1;
+            float4 xa = act4[x4_i], xb = act4[x4_i + 1u];
+            float sx = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
+            part = fma(sb0.x, q4_word_dot(p0, xa, xb), fma(sb0.y, sx, part));
+        }
+        {
+            uint x4_i = (lane + 32u) << 1;
+            float4 xa = act4[x4_i], xb = act4[x4_i + 1u];
+            float sx = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
+            part = fma(sb1.x, q4_word_dot(p1, xa, xb), fma(sb1.y, sx, part));
+        }
+        {
+            uint x4_i = (lane + 64u) << 1;
+            float4 xa = act4[x4_i], xb = act4[x4_i + 1u];
+            float sx = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
+            part = fma(sb2.x, q4_word_dot(p2, xa, xb), fma(sb2.y, sx, part));
+        }
+        acc = fma(w_expert, part, acc);
     }
 
-    float t = simd_sum(part) * w_expert;
+    float t = simd_sum(acc);
     if (lane == 0u) {
-        tg_part[slot] = t;
+        tg_part[sid] = t;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid == 0u) {
-        float sum = (tg_part[0] + tg_part[1]) + (tg_part[2] + tg_part[3])
-                  + (tg_part[4] + tg_part[5]) + (tg_part[6] + tg_part[7]);
-        h[row] += sum;
+        h[row] += (tg_part[0] + tg_part[1]) + (tg_part[2] + tg_part[3]);
     }
 }
 

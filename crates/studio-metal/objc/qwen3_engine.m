@@ -538,7 +538,7 @@ static NSUInteger encode_forward_into_slot(
         [h.argTable setAddress:attn_out_addr atIndex:8];
         [h.argTable setAddress:attn_p_addr atIndex:9];
         [enc setArgumentTable:h.argTable];
-        [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
         barrier_dispatch(enc);
         if (enable_profile) {
             [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:ts_idx++];
@@ -557,18 +557,17 @@ static NSUInteger encode_forward_into_slot(
             [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:ts_idx++];
         }
 
-        // 2f+2g. Fused post_attention_layernorm + Coalesced 64-TG Split-K 8-bit Router GEMV
+        // 2f+2g. ZERO-x_tg-SRAM 128-TG Split-K=4 Coalesced 8-bit Router GEMV + bfloat2 sb2!
         [enc setComputePipelineState:h.psoRouterGemv];
         [h.argTable setAddress:L->router_gate.weight atIndex:0];
         [h.argTable setAddress:L->router_gate.scales atIndex:1];
-        [h.argTable setAddress:L->router_gate.biases atIndex:2];
-        [h.argTable setAddress:h_addr atIndex:3];
-        [h.argTable setAddress:L->post_attention_layernorm atIndex:4];
-        [h.argTable setAddress:h_norm_addr atIndex:5];
-        [h.argTable setAddress:router_logits_addr atIndex:6];
-        [h.argTable setAddress:rms_p_addr atIndex:7];
+        [h.argTable setAddress:h_addr atIndex:2];
+        [h.argTable setAddress:L->post_attention_layernorm atIndex:3];
+        [h.argTable setAddress:h_norm_addr atIndex:4];
+        [h.argTable setAddress:router_logits_addr atIndex:5];
+        [h.argTable setAddress:rms_p_addr atIndex:6];
         [enc setArgumentTable:h.argTable];
-        [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(128, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         barrier_dispatch(enc);
         if (enable_profile) {
             [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:ts_idx++];
@@ -590,7 +589,7 @@ static NSUInteger encode_forward_into_slot(
             [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:ts_idx++];
         }
 
-        // 2i. 2048-TG All-8-Experts-In-Parallel Coalesced MoE Down + bfloat2 sb2 (2048 TGs x 256 threads)
+        // 2i. 2048-TG x 128-Thread Dual-Expert-Prefetched MoE Down + bfloat2 sb2 (2048 TGs x 128 threads)
         [enc setComputePipelineState:h.psoMoeDown];
         [h.argTable setAddress:L->moe_down_proj.weight atIndex:0];
         [h.argTable setAddress:L->moe_down_proj.scales atIndex:1];
@@ -599,7 +598,7 @@ static NSUInteger encode_forward_into_slot(
         [h.argTable setAddress:topk_w_addr atIndex:4];
         [h.argTable setAddress:h_addr atIndex:5];
         [enc setArgumentTable:h.argTable];
-        [enc dispatchThreadgroups:MTLSizeMake(2048, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(2048, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         barrier_dispatch(enc);
         if (enable_profile) {
             [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:ts_idx++];
@@ -638,10 +637,9 @@ static NSUInteger encode_forward_into_slot(
         [enc setComputePipelineState:h.psoGemvQ4];
         [h.argTable setAddress:addrs.lm_head.weight atIndex:0];
         [h.argTable setAddress:addrs.lm_head.scales atIndex:1];
-        [h.argTable setAddress:addrs.lm_head.biases atIndex:2];
-        [h.argTable setAddress:h_norm_addr atIndex:3];
-        [h.argTable setAddress:h.logitsBuf.gpuAddress atIndex:4];
-        [h.argTable setAddress:lm_gemv_p_addr atIndex:5];
+        [h.argTable setAddress:h_norm_addr atIndex:2];
+        [h.argTable setAddress:h.logitsBuf.gpuAddress atIndex:3];
+        [h.argTable setAddress:lm_gemv_p_addr atIndex:4];
         [enc setArgumentTable:h.argTable];
         [enc dispatchThreadgroups:MTLSizeMake(lm_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         barrier_dispatch(enc);

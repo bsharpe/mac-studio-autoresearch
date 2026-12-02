@@ -262,7 +262,35 @@ pub fn load_qwen3_engine(
         offsets.insert(format!("{p}.mlp.switch_mlp.down_packed.sb2"), d_sb2_off);
         consumed.insert(ds);
         consumed.insert(db);
+
+        // 2e. Interleaved (scale, bias) bfloat2 for router_gate
+        let rs = format!("{p}.mlp.gate.scales");
+        let rb = format!("{p}.mlp.gate.biases");
+        let (l_rs, l_rb) = (loc_of(&rs)?, loc_of(&rb)?);
+        let r_sb2_off = alloc_slot(l_rs.len + l_rb.len);
+        jobs.push(PackJob::InterleaveSb2 {
+            scales: l_rs,
+            biases: l_rb,
+            dst_offset: r_sb2_off,
+        });
+        offsets.insert(format!("{p}.mlp.gate.sb2"), r_sb2_off);
+        consumed.insert(rs);
+        consumed.insert(rb);
     }
+
+    // 2f. Interleaved (scale, bias) bfloat2 for lm_head
+    let lms = "lm_head.scales".to_string();
+    let lmb = "lm_head.biases".to_string();
+    let (l_lms, l_lmb) = (loc_of(&lms)?, loc_of(&lmb)?);
+    let lm_sb2_off = alloc_slot(l_lms.len + l_lmb.len);
+    jobs.push(PackJob::InterleaveSb2 {
+        scales: l_lms,
+        biases: l_lmb,
+        dst_offset: lm_sb2_off,
+    });
+    offsets.insert("lm_head.sb2".to_string(), lm_sb2_off);
+    consumed.insert(lms);
+    consumed.insert(lmb);
 
     // Copy all remaining tensors raw with 256-byte alignment
     for (name, &loc) in &locs {
@@ -477,10 +505,16 @@ pub fn load_qwen3_engine(
         })
     };
 
+    let lm_w = addr_of("lm_head.weight")?;
+    let lm_sb2 = addr_of("lm_head.sb2")?;
     let mut addrs = Q3ModelAddrs {
         embed_tokens: quant_of("model.embed_tokens")?,
         final_norm: addr_of("model.norm.weight")?,
-        lm_head: quant_of("lm_head")?,
+        lm_head: Q3QuantTensorAddrs {
+            weight: lm_w,
+            scales: lm_sb2,
+            biases: lm_sb2,
+        },
         layers: [Q3LayerAddrs::default(); Q3_NUM_LAYERS],
     };
 
@@ -495,6 +529,8 @@ pub fn load_qwen3_engine(
         let dn_w = addr_of(&format!("{p}.mlp.switch_mlp.down_proj.weight"))?;
         let dn_sb2 = addr_of(&format!("{p}.mlp.switch_mlp.down_packed.sb2"))?;
 
+        let rg_w = addr_of(&format!("{p}.mlp.gate.weight"))?;
+        let rg_sb2 = addr_of(&format!("{p}.mlp.gate.sb2"))?;
         addrs.layers[l] = Q3LayerAddrs {
             input_layernorm: addr_of(&format!("{p}.input_layernorm.weight"))?,
             // q_proj stores the fused contiguous [5120, 2048] QKV weights + interleaved sb2!
@@ -514,7 +550,12 @@ pub fn load_qwen3_engine(
             q_norm: addr_of(&format!("{p}.self_attn.q_norm.weight"))?,
             k_norm: addr_of(&format!("{p}.self_attn.k_norm.weight"))?,
             post_attention_layernorm: addr_of(&format!("{p}.post_attention_layernorm.weight"))?,
-            router_gate: quant_of(&format!("{p}.mlp.gate"))?,
+            // router_gate stores 8-bit weights + interleaved bfloat2 (scale, bias) in scales!
+            router_gate: Q3QuantTensorAddrs {
+                weight: rg_w,
+                scales: rg_sb2,
+                biases: rg_sb2,
+            },
             // moe_gate_proj stores interleaved [128, 768, 2, 2048] Gate+Up weights + sb2!
             moe_gate_proj: Q3QuantTensorAddrs {
                 weight: gu_w,
