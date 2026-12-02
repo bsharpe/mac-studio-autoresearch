@@ -254,7 +254,7 @@ StudioQwen3Engine *studio_qwen3_engine_create(
         // Activation scratch buffers
         id<MTLBuffer> h_buf = [device newBufferWithLength:Q3_HIDDEN_DIM * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> h_norm_buf = [device newBufferWithLength:Q3_HIDDEN_DIM * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> q_buf = [device newBufferWithLength:4096 * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> q_buf = [device newBufferWithLength:5120 * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> k_buf = [device newBufferWithLength:512 * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> v_buf = [device newBufferWithLength:512 * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> attn_out_buf = [device newBufferWithLength:4096 * sizeof(float) options:MTLResourceStorageModeShared];
@@ -427,8 +427,8 @@ static NSUInteger encode_forward_into_slot(
     uint64_t h_addr = h.hBuf.gpuAddress;
     uint64_t h_norm_addr = h.hNormBuf.gpuAddress;
     uint64_t q_addr = h.qBuf.gpuAddress;
-    uint64_t k_addr = h.kBuf.gpuAddress;
-    uint64_t v_addr = h.vBuf.gpuAddress;
+    uint64_t k_addr = q_addr + (uint64_t)(4096u * sizeof(float));
+    uint64_t v_addr = q_addr + (uint64_t)(4608u * sizeof(float));
     uint64_t attn_out_addr = h.attnOutBuf.gpuAddress;
     uint64_t router_logits_addr = h.routerLogitsBuf.gpuAddress;
     uint64_t topk_ids_addr = h.topkIdsBuf.gpuAddress;
@@ -502,23 +502,14 @@ static NSUInteger encode_forward_into_slot(
     for (uint32_t l = 0; l < Q3_NUM_LAYERS; ++l) {
         const Q3LayerAddrs *L = &addrs.layers[l];
 
-        // 2a+2b. Fused input_layernorm + Q/K/V projections (320 TGs x 256 threads = 8 sg x 2 rows)
+        // 2a+2b. Fused input_layernorm + Contiguous 2-ptr [5120, 2048] QKV (320 TGs x 256 threads, 2 rows/sg)
         [enc setComputePipelineState:h.psoFusedRmsQkv];
         [h.argTable setAddress:h_addr atIndex:0];
         [h.argTable setAddress:L->input_layernorm atIndex:1];
         [h.argTable setAddress:L->q_proj.weight atIndex:2];
         [h.argTable setAddress:L->q_proj.scales atIndex:3];
-        [h.argTable setAddress:L->q_proj.biases atIndex:4];
-        [h.argTable setAddress:L->k_proj.weight atIndex:5];
-        [h.argTable setAddress:L->k_proj.scales atIndex:6];
-        [h.argTable setAddress:L->k_proj.biases atIndex:7];
-        [h.argTable setAddress:L->v_proj.weight atIndex:8];
-        [h.argTable setAddress:L->v_proj.scales atIndex:9];
-        [h.argTable setAddress:L->v_proj.biases atIndex:10];
-        [h.argTable setAddress:q_addr atIndex:11];
-        [h.argTable setAddress:k_addr atIndex:12];
-        [h.argTable setAddress:v_addr atIndex:13];
-        [h.argTable setAddress:rms_p_addr atIndex:14];
+        [h.argTable setAddress:q_addr atIndex:4];
+        [h.argTable setAddress:rms_p_addr atIndex:5];
         [enc setArgumentTable:h.argTable];
         [enc dispatchThreadgroups:MTLSizeMake(320, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         barrier_dispatch(enc);
@@ -553,21 +544,20 @@ static NSUInteger encode_forward_into_slot(
             [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:ts_idx++];
         }
 
-        // 2e. High-occupancy 2-row/sg Output projection + fused residual add (256 TGs x 128 threads)
+        // 2e. High-occupancy 1-row/sg Output projection + packed sb2 + residual add (512 TGs x 128 threads)
         [enc setComputePipelineState:h.psoOProj];
         [h.argTable setAddress:L->o_proj.weight atIndex:0];
         [h.argTable setAddress:L->o_proj.scales atIndex:1];
-        [h.argTable setAddress:L->o_proj.biases atIndex:2];
-        [h.argTable setAddress:attn_out_addr atIndex:3];
-        [h.argTable setAddress:h_addr atIndex:4];
+        [h.argTable setAddress:attn_out_addr atIndex:2];
+        [h.argTable setAddress:h_addr atIndex:3];
         [enc setArgumentTable:h.argTable];
-        [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(512, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         barrier_dispatch(enc);
         if (enable_profile) {
             [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:ts_idx++];
         }
 
-        // 2f+2g. Fused post_attention_layernorm + Parallel 8-bit Router GEMV (32 TGs)
+        // 2f+2g. Fused post_attention_layernorm + Coalesced 64-TG Split-K 8-bit Router GEMV
         [enc setComputePipelineState:h.psoRouterGemv];
         [h.argTable setAddress:L->router_gate.weight atIndex:0];
         [h.argTable setAddress:L->router_gate.scales atIndex:1];
@@ -578,43 +568,38 @@ static NSUInteger encode_forward_into_slot(
         [h.argTable setAddress:router_logits_addr atIndex:6];
         [h.argTable setAddress:rms_p_addr atIndex:7];
         [enc setArgumentTable:h.argTable];
-        [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         barrier_dispatch(enc);
         if (enable_profile) {
             [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:ts_idx++];
         }
 
-        // 2h. Fused Router Softmax/Top-8 + MoE Gate + Up + SwiGLU (96 x 8 = 768 TGs x 256 threads)
+        // 2h. Fused Router Softmax/Top-8 + Interleaved 2-ptr MoE Gate+Up+SiLU (192 x 8 = 1,536 TGs x 128 threads)
         [enc setComputePipelineState:h.psoMoeGateUp];
         [h.argTable setAddress:L->moe_gate_proj.weight atIndex:0];
         [h.argTable setAddress:L->moe_gate_proj.scales atIndex:1];
-        [h.argTable setAddress:L->moe_gate_proj.biases atIndex:2];
-        [h.argTable setAddress:L->moe_up_proj.weight atIndex:3];
-        [h.argTable setAddress:L->moe_up_proj.scales atIndex:4];
-        [h.argTable setAddress:L->moe_up_proj.biases atIndex:5];
-        [h.argTable setAddress:h_norm_addr atIndex:6];
-        [h.argTable setAddress:router_logits_addr atIndex:7];
-        [h.argTable setAddress:topk_ids_addr atIndex:8];
-        [h.argTable setAddress:topk_w_addr atIndex:9];
-        [h.argTable setAddress:moe_act_addr atIndex:10];
+        [h.argTable setAddress:h_norm_addr atIndex:2];
+        [h.argTable setAddress:router_logits_addr atIndex:3];
+        [h.argTable setAddress:topk_ids_addr atIndex:4];
+        [h.argTable setAddress:topk_w_addr atIndex:5];
+        [h.argTable setAddress:moe_act_addr atIndex:6];
         [enc setArgumentTable:h.argTable];
-        [enc dispatchThreadgroups:MTLSizeMake(96, 8, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(192, 8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         barrier_dispatch(enc);
         if (enable_profile) {
             [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:ts_idx++];
         }
 
-        // 2i. Coalesced 1-row/sg MoE Down + Weighted Sum + Residual Add (512 TGs x 128 threads)
+        // 2i. 1024-TG All-8-Experts-In-Parallel uint2 + bfloat4 MoE Down (1024 TGs x 256 threads)
         [enc setComputePipelineState:h.psoMoeDown];
         [h.argTable setAddress:L->moe_down_proj.weight atIndex:0];
         [h.argTable setAddress:L->moe_down_proj.scales atIndex:1];
-        [h.argTable setAddress:L->moe_down_proj.biases atIndex:2];
-        [h.argTable setAddress:moe_act_addr atIndex:3];
-        [h.argTable setAddress:topk_ids_addr atIndex:4];
-        [h.argTable setAddress:topk_w_addr atIndex:5];
-        [h.argTable setAddress:h_addr atIndex:6];
+        [h.argTable setAddress:moe_act_addr atIndex:2];
+        [h.argTable setAddress:topk_ids_addr atIndex:3];
+        [h.argTable setAddress:topk_w_addr atIndex:4];
+        [h.argTable setAddress:h_addr atIndex:5];
         [enc setArgumentTable:h.argTable];
-        [enc dispatchThreadgroups:MTLSizeMake(512, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(1024, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         barrier_dispatch(enc);
         if (enable_profile) {
             [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:ts_idx++];
