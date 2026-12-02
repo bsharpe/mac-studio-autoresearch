@@ -502,7 +502,7 @@ static NSUInteger encode_forward_into_slot(
     for (uint32_t l = 0; l < Q3_NUM_LAYERS; ++l) {
         const Q3LayerAddrs *L = &addrs.layers[l];
 
-        // 2a+2b. Fused input_layernorm + Contiguous 2-ptr [5120, 2048] QKV (320 TGs x 256 threads, 2 rows/sg)
+        // 2a+2b. ZERO-x_tg-SRAM Fused input_layernorm + Contiguous [5120, 2048] QKV (640 TGs x 128 threads, 2 rows/sg!)
         [enc setComputePipelineState:h.psoFusedRmsQkv];
         [h.argTable setAddress:h_addr atIndex:0];
         [h.argTable setAddress:L->input_layernorm atIndex:1];
@@ -511,7 +511,7 @@ static NSUInteger encode_forward_into_slot(
         [h.argTable setAddress:q_addr atIndex:4];
         [h.argTable setAddress:rms_p_addr atIndex:5];
         [enc setArgumentTable:h.argTable];
-        [enc dispatchThreadgroups:MTLSizeMake(320, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(640, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         barrier_dispatch(enc);
         if (enable_profile) {
             [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:ts_idx++];
@@ -544,14 +544,14 @@ static NSUInteger encode_forward_into_slot(
             [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:ts_idx++];
         }
 
-        // 2e. High-occupancy 1-row/sg Output projection + packed sb2 + residual add (512 TGs x 128 threads)
+        // 2e. ZERO-SRAM unit-stride 512B uint4 2-row/sg Output projection + residual add (256 TGs x 128 threads)
         [enc setComputePipelineState:h.psoOProj];
         [h.argTable setAddress:L->o_proj.weight atIndex:0];
         [h.argTable setAddress:L->o_proj.scales atIndex:1];
         [h.argTable setAddress:attn_out_addr atIndex:2];
         [h.argTable setAddress:h_addr atIndex:3];
         [enc setArgumentTable:h.argTable];
-        [enc dispatchThreadgroups:MTLSizeMake(512, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         barrier_dispatch(enc);
         if (enable_profile) {
             [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:ts_idx++];
@@ -574,7 +574,7 @@ static NSUInteger encode_forward_into_slot(
             [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:ts_idx++];
         }
 
-        // 2h. Fused Router Softmax/Top-8 + Interleaved 2-ptr MoE Gate+Up+SiLU (192 x 8 = 1,536 TGs x 128 threads)
+        // 2h. ZERO-x_tg-SRAM Fused Top-8 + Interleaved 2-row/sg MoE Gate+Up+SiLU (192 x 8 = 1,536 TGs x 128 threads)
         [enc setComputePipelineState:h.psoMoeGateUp];
         [h.argTable setAddress:L->moe_gate_proj.weight atIndex:0];
         [h.argTable setAddress:L->moe_gate_proj.scales atIndex:1];
@@ -590,7 +590,7 @@ static NSUInteger encode_forward_into_slot(
             [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:ts_idx++];
         }
 
-        // 2i. 1024-TG All-8-Experts-In-Parallel uint2 + bfloat4 MoE Down (1024 TGs x 256 threads)
+        // 2i. 2048-TG All-8-Experts-In-Parallel Coalesced MoE Down + bfloat2 sb2 (2048 TGs x 256 threads)
         [enc setComputePipelineState:h.psoMoeDown];
         [h.argTable setAddress:L->moe_down_proj.weight atIndex:0];
         [h.argTable setAddress:L->moe_down_proj.scales atIndex:1];
@@ -599,7 +599,7 @@ static NSUInteger encode_forward_into_slot(
         [h.argTable setAddress:topk_w_addr atIndex:4];
         [h.argTable setAddress:h_addr atIndex:5];
         [enc setArgumentTable:h.argTable];
-        [enc dispatchThreadgroups:MTLSizeMake(1024, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(2048, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         barrier_dispatch(enc);
         if (enable_profile) {
             [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:ts_idx++];

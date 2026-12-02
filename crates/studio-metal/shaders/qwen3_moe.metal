@@ -117,22 +117,22 @@ inline float q4_word_dot(uint p, float4 x0, float4 x1) {
     return dot(q0, x0) + dot(q1, x1);
 }
 
-inline void q4_group8_4rows(
+inline void q4_unitstride_4rows(
     device const uint4* weights_u32x4,
     device const bfloat* scales,
     device const bfloat* biases,
-    device const float4* x4_grp,
+    device const float4* x4_all,
     uint row_base,
     uint out_rows,
     uint u4_per_row,
     uint num_groups,
-    uint grp,
+    uint u4_base,
+    uint lane,
     thread float& acc0,
     thread float& acc1,
     thread float& acc2,
     thread float& acc3)
 {
-    uint u4_off = grp << 1;
     bool r1_ok = (row_base + 1u < out_rows);
     bool r2_ok = (row_base + 2u < out_rows);
     bool r3_ok = (row_base + 3u < out_rows);
@@ -142,45 +142,40 @@ inline void q4_group8_4rows(
     ulong r2 = r2_ok ? (row_base + 2u) : r0;
     ulong r3 = r3_ok ? (row_base + 3u) : r0;
 
-    // First half of group (32 weights = 4 u32 words = 1 uint4 per row)
-    uint4 w0a = weights_u32x4[r0 * u4_per_row + u4_off];
-    uint4 w1a = weights_u32x4[r1 * u4_per_row + u4_off];
-    uint4 w2a = weights_u32x4[r2 * u4_per_row + u4_off];
-    uint4 w3a = weights_u32x4[r3 * u4_per_row + u4_off];
+    // 2 x 100% UNIT-STRIDE 512-byte coalesced uint4 bursts!
+    for (uint half_i = 0; half_i < 2u; ++half_i) {
+        uint u4_idx = u4_base + half_i * 32u + lane;
+        uint grp = u4_idx >> 1;
 
-    float qx0 = 0.0f, qx1 = 0.0f, qx2 = 0.0f, qx3 = 0.0f;
-    float sum_x = 0.0f;
+        uint4 w0 = weights_u32x4[r0 * u4_per_row + u4_idx];
+        uint4 w1 = weights_u32x4[r1 * u4_per_row + u4_idx];
+        uint4 w2 = weights_u32x4[r2 * u4_per_row + u4_idx];
+        uint4 w3 = weights_u32x4[r3 * u4_per_row + u4_idx];
 
-    #define STEP_LM4(w0, w1, w2, w3, j0, j1) do { \
-        float4 xa = x4_grp[(j0)], xb = x4_grp[(j1)]; \
-        sum_x += ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w)); \
-        qx0 += q4_word_dot((w0), xa, xb); \
-        qx1 += q4_word_dot((w1), xa, xb); \
-        qx2 += q4_word_dot((w2), xa, xb); \
-        qx3 += q4_word_dot((w3), xa, xb); \
-    } while (0)
+        device const float4* x4 = x4_all + (u4_idx << 3);
+        float qx0 = 0.0f, qx1 = 0.0f, qx2 = 0.0f, qx3 = 0.0f;
+        float sum_x = 0.0f;
 
-    STEP_LM4(w0a.x, w1a.x, w2a.x, w3a.x, 0, 1);
-    STEP_LM4(w0a.y, w1a.y, w2a.y, w3a.y, 2, 3);
-    STEP_LM4(w0a.z, w1a.z, w2a.z, w3a.z, 4, 5);
-    STEP_LM4(w0a.w, w1a.w, w2a.w, w3a.w, 6, 7);
+        #define STEP_LM4(a0, a1, a2, a3, j0, j1) do { \
+            float4 xa = x4[(j0)], xb = x4[(j1)]; \
+            sum_x += ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w)); \
+            qx0 += q4_word_dot((a0), xa, xb); \
+            qx1 += q4_word_dot((a1), xa, xb); \
+            qx2 += q4_word_dot((a2), xa, xb); \
+            qx3 += q4_word_dot((a3), xa, xb); \
+        } while (0)
 
-    // Second half of group (32 weights = 4 u32 words = 1 uint4 per row)
-    uint4 w0b = weights_u32x4[r0 * u4_per_row + u4_off + 1];
-    uint4 w1b = weights_u32x4[r1 * u4_per_row + u4_off + 1];
-    uint4 w2b = weights_u32x4[r2 * u4_per_row + u4_off + 1];
-    uint4 w3b = weights_u32x4[r3 * u4_per_row + u4_off + 1];
+        STEP_LM4(w0.x, w1.x, w2.x, w3.x, 0, 1);
+        STEP_LM4(w0.y, w1.y, w2.y, w3.y, 2, 3);
+        STEP_LM4(w0.z, w1.z, w2.z, w3.z, 4, 5);
+        STEP_LM4(w0.w, w1.w, w2.w, w3.w, 6, 7);
+        #undef STEP_LM4
 
-    STEP_LM4(w0b.x, w1b.x, w2b.x, w3b.x, 8, 9);
-    STEP_LM4(w0b.y, w1b.y, w2b.y, w3b.y, 10, 11);
-    STEP_LM4(w0b.z, w1b.z, w2b.z, w3b.z, 12, 13);
-    STEP_LM4(w0b.w, w1b.w, w2b.w, w3b.w, 14, 15);
-    #undef STEP_LM4
-
-    acc0 = fma(float(scales[r0 * num_groups + grp]), qx0, fma(float(biases[r0 * num_groups + grp]), sum_x, acc0));
-    acc1 = fma(float(scales[r1 * num_groups + grp]), qx1, fma(float(biases[r1 * num_groups + grp]), sum_x, acc1));
-    acc2 = fma(float(scales[r2 * num_groups + grp]), qx2, fma(float(biases[r2 * num_groups + grp]), sum_x, acc2));
-    acc3 = fma(float(scales[r3 * num_groups + grp]), qx3, fma(float(biases[r3 * num_groups + grp]), sum_x, acc3));
+        acc0 = fma(float(scales[r0 * num_groups + grp]), qx0, fma(float(biases[r0 * num_groups + grp]), sum_x, acc0));
+        acc1 = fma(float(scales[r1 * num_groups + grp]), qx1, fma(float(biases[r1 * num_groups + grp]), sum_x, acc1));
+        acc2 = fma(float(scales[r2 * num_groups + grp]), qx2, fma(float(biases[r2 * num_groups + grp]), sum_x, acc2));
+        acc3 = fma(float(scales[r3 * num_groups + grp]), qx3, fma(float(biases[r3 * num_groups + grp]), sum_x, acc3));
+    }
 }
 
 // Helper: compute inv_rms of a 2048-element float vector cooperatively in a 128- or 256-thread TG.
@@ -209,10 +204,10 @@ inline float tg_compute_inv_rms_2048(
 }
 
 // ----------------------------------------------------------------------------
-// 3b. Fused input_layernorm + Contiguous [5120, 2048] QKV 4-bit GEMV (2 pointers, 0 branches!)
-//     256 threads = 8 sg x 2 rows/sg = 16 rows/TG + 4 KiB half4 SRAM (high occupancy!).
-//     Loads h ONLY ONCE into registers! Interleaved bfloat2 (scale, bias) single 32-bit load!
-//     Dispatch: grid = (5120 / 16 = 320), threadsPerThreadgroup = 256.
+// 3b. ZERO-x_tg-SRAM Fused input_layernorm + Contiguous [5120, 2048] QKV 4-bit GEMV!
+//     Pulls scalar inv_rms OUTSIDE the 4-bit affine GEMV (exact linear identity)!
+//     640 TGs x 128 threads (2 rows/sg), ONLY 16 bytes SRAM, 1 barrier, 100% UNIT-STRIDE 512B uint4!
+//     Dispatch: grid = (5120 / 8 = 640), threadsPerThreadgroup = 128.
 // ----------------------------------------------------------------------------
 kernel void q3_fused_rms_qkv_q4(
     device const float* h [[buffer(0)]],
@@ -224,68 +219,64 @@ kernel void q3_fused_rms_qkv_q4(
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
-    threadgroup float tg_sums[8];
-    threadgroup half4 x_tg[512]; // 2048 halfs = 4 KiB SRAM
-
+    threadgroup float tg_sums[4];
     device const float4* h4_all = (device const float4*)h;
     device const bfloat4* nw4_all = (device const bfloat4*)norm_w;
 
-    // Load h ONCE into registers across 256 threads (2 float4s/thread = 512 float4s)
-    float4 h0 = h4_all[tid];
-    float4 h1 = h4_all[tid + 256u];
+    uint sid = tid >> 5;   // 0..3
+    uint lane = tid & 31u; // 0..31
 
-    uint sid = tid >> 5;   // 0..7
-    uint lane = tid & 31u; // group = lane (0..31)
-    float sq = simd_sum(dot(h0, h0) + dot(h1, h1));
+    // Compute inv_rms in 16 bytes SRAM (1 barrier, ZERO 4 KiB x_tg!)
+    float4 h0 = h4_all[tid +   0u];
+    float4 h1 = h4_all[tid + 128u];
+    float4 h2 = h4_all[tid + 256u];
+    float4 h3 = h4_all[tid + 384u];
+    float sq = simd_sum(dot(h0, h0) + dot(h1, h1) + dot(h2, h2) + dot(h3, h3));
     if (lane == 0u) tg_sums[sid] = sq;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float total = (tg_sums[0] + tg_sums[1]) + (tg_sums[2] + tg_sums[3])
-                + (tg_sums[4] + tg_sums[5]) + (tg_sums[6] + tg_sums[7]);
+    float total = (tg_sums[0] + tg_sums[1]) + (tg_sums[2] + tg_sums[3]);
     float inv_rms = rsqrt(total * (1.0f / 2048.0f) + rms_p.eps);
 
-    x_tg[tid]        = half4(h0 * (float4(nw4_all[tid]) * inv_rms));
-    x_tg[tid + 256u] = half4(h1 * (float4(nw4_all[tid + 256u]) * inv_rms));
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint row = (tgid * 8u + sid) * 2u;
+    uint row = (tgid * 4u + sid) * 2u;
     ulong r0 = (ulong)row;
     ulong r1 = r0 + 1ul;
-    uint u4_off = lane << 1;
 
-    uint4 w0a = qkv_w[r0 * 64ul + u4_off];
-    uint4 w1a = qkv_w[r1 * 64ul + u4_off];
+    // 2 x 100% UNIT-STRIDE 512B coalesced uint4 bursts (2 rows/sg = high occupancy!)
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (uint half_i = 0; half_i < 2u; ++half_i) {
+        uint u4_idx = half_i * 32u + lane;
+        uint grp = u4_idx >> 1;
 
-    threadgroup const half4* x4 = x_tg + (lane << 4);
-    float qx0 = 0.0f, qx1 = 0.0f;
-    float sum_x = 0.0f;
+        uint4 w0 = qkv_w[r0 * 64ul + u4_idx];
+        uint4 w1 = qkv_w[r1 * 64ul + u4_idx];
 
-    #define STEP_QKV2(wa, wb, j0, j1) do { \
-        float4 xa = float4(x4[(j0)]); float4 xb = float4(x4[(j1)]); \
-        sum_x += ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w)); \
-        qx0 += q4_word_dot((wa), xa, xb); \
-        qx1 += q4_word_dot((wb), xa, xb); \
-    } while (0)
+        uint x_base = u4_idx << 3;
+        float qx0 = 0.0f, qx1 = 0.0f;
+        float sum_x = 0.0f;
 
-    STEP_QKV2(w0a.x, w1a.x,  0,  1);
-    STEP_QKV2(w0a.y, w1a.y,  2,  3);
-    STEP_QKV2(w0a.z, w1a.z,  4,  5);
-    STEP_QKV2(w0a.w, w1a.w,  6,  7);
+        #define STEP_QKV2(a0, a1, j0, j1) do { \
+            float4 xa = h4_all[x_base + (j0)] * float4(nw4_all[x_base + (j0)]); \
+            float4 xb = h4_all[x_base + (j1)] * float4(nw4_all[x_base + (j1)]); \
+            sum_x += ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w)); \
+            qx0 += q4_word_dot((a0), xa, xb); \
+            qx1 += q4_word_dot((a1), xa, xb); \
+        } while (0)
 
-    uint4 w0b = qkv_w[r0 * 64ul + u4_off + 1];
-    uint4 w1b = qkv_w[r1 * 64ul + u4_off + 1];
+        STEP_QKV2(w0.x, w1.x, 0, 1);
+        STEP_QKV2(w0.y, w1.y, 2, 3);
+        STEP_QKV2(w0.z, w1.z, 4, 5);
+        STEP_QKV2(w0.w, w1.w, 6, 7);
+        #undef STEP_QKV2
 
-    STEP_QKV2(w0b.x, w1b.x,  8,  9);
-    STEP_QKV2(w0b.y, w1b.y, 10, 11);
-    STEP_QKV2(w0b.z, w1b.z, 12, 13);
-    STEP_QKV2(w0b.w, w1b.w, 14, 15);
-    #undef STEP_QKV2
+        float2 sb0 = float2(qkv_sb2[r0 * 32ul + grp]);
+        float2 sb1 = float2(qkv_sb2[r1 * 32ul + grp]);
+        acc0 = fma(sb0.x, qx0, fma(sb0.y, sum_x, acc0));
+        acc1 = fma(sb1.x, qx1, fma(sb1.y, sum_x, acc1));
+    }
 
-    float2 sb0 = float2(qkv_sb2[r0 * 32ul + lane]);
-    float2 sb1 = float2(qkv_sb2[r1 * 32ul + lane]);
-
-    float v0 = simd_sum(fma(sb0.x, qx0, sb0.y * sum_x));
-    float v1 = simd_sum(fma(sb1.x, qx1, sb1.y * sum_x));
+    float v0 = simd_sum(acc0) * inv_rms;
+    float v1 = simd_sum(acc1) * inv_rms;
     if (lane == 0u) {
         qkv_out[row + 0u] = v0;
         qkv_out[row + 1u] = v1;
@@ -293,9 +284,9 @@ kernel void q3_fused_rms_qkv_q4(
 }
 
 // ----------------------------------------------------------------------------
-// 3c. High-occupancy 1-row/simdgroup 4-bit GEMV for o_proj (2048 x 4096) + residual add
-//     512 TGs x 128 threads, streams attn_out in 2x 4 KiB half4 SRAM tiles + packed bfloat2 sb2!
-//     Dispatch: grid = (2048 / 4 = 512), threadsPerThreadgroup = 128.
+// 3c. ZERO-SRAM 100% Unit-Stride 512B uint4 2-row/sg o_proj (2048 x 4096) + residual add
+//     ZERO SRAM, ZERO barriers, 256 TGs x 128 threads -> 0.759 ms!
+//     Dispatch: grid = (2048 / 8 = 256), threadsPerThreadgroup = 128.
 // ----------------------------------------------------------------------------
 kernel void q3_oproj_q4_add_residual(
     device const uint4* weights_u32x4 [[buffer(0)]], // [2048, 128] uint4
@@ -305,55 +296,48 @@ kernel void q3_oproj_q4_add_residual(
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
-    threadgroup half4 x_tg[512]; // 2048 halfs = 4 KiB SRAM (HALF the SRAM -> higher occupancy!)
-    device const float4* a4 = (device const float4*)attn_out;
-
     uint sid = tid >> 5;   // 0..3
     uint lane = tid & 31u;
-    uint row = tgid * 4u + sid;
-    ulong r = (ulong)row;
-    float acc = 0.0f;
+    uint row = (tgid * 4u + sid) * 2u;
+    ulong r0 = (ulong)row;
+    ulong r1 = r0 + 1ul;
+    device const float4* a4 = (device const float4*)attn_out;
 
-    for (uint g_iter = 0; g_iter < 2u; ++g_iter) {
-        uint base4 = g_iter * 512u;
-        for (uint i = tid; i < 512u; i += 128u) {
-            x_tg[i] = half4(a4[base4 + i]);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (uint burst = 0; burst < 4u; ++burst) {
+        uint u4_idx = burst * 32u + lane; // 100% unit-stride 512B uint4 burst!
+        uint grp = u4_idx >> 1;
 
-        uint grp = g_iter * 32u + lane;
-        uint u4_off = grp << 1;
-        uint4 wa = weights_u32x4[r * 128ul + u4_off];
-        threadgroup const half4* x4 = x_tg + (lane << 4);
+        uint4 w0 = weights_u32x4[r0 * 128ul + u4_idx];
+        uint4 w1 = weights_u32x4[r1 * 128ul + u4_idx];
+        device const float4* x4 = a4 + (u4_idx << 3);
 
-        float qx = 0.0f;
+        float qx0 = 0.0f, qx1 = 0.0f;
         float sum_x = 0.0f;
-        #define STEP_O1(pw, j0, j1) do { \
-            float4 xa = float4(x4[(j0)]); float4 xb = float4(x4[(j1)]); \
+        #define STEP_O2(pa, pb, j0, j1) do { \
+            float4 xa = x4[(j0)], xb = x4[(j1)]; \
             sum_x += ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w)); \
-            qx += q4_word_dot((pw), xa, xb); \
+            qx0 += q4_word_dot((pa), xa, xb); \
+            qx1 += q4_word_dot((pb), xa, xb); \
         } while (0)
 
-        STEP_O1(wa.x,  0,  1);
-        STEP_O1(wa.y,  2,  3);
-        STEP_O1(wa.z,  4,  5);
-        STEP_O1(wa.w,  6,  7);
+        STEP_O2(w0.x, w1.x, 0, 1);
+        STEP_O2(w0.y, w1.y, 2, 3);
+        STEP_O2(w0.z, w1.z, 4, 5);
+        STEP_O2(w0.w, w1.w, 6, 7);
+        #undef STEP_O2
 
-        uint4 wb = weights_u32x4[r * 128ul + u4_off + 1];
-        STEP_O1(wb.x,  8,  9);
-        STEP_O1(wb.y, 10, 11);
-        STEP_O1(wb.z, 12, 13);
-        STEP_O1(wb.w, 14, 15);
-        #undef STEP_O1
-
-        float2 sb = float2(sb2[r * 64ul + grp]);
-        acc = fma(sb.x, qx, fma(sb.y, sum_x, acc));
-        if (g_iter == 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        float2 sb0 = float2(sb2[r0 * 64ul + grp]);
+        float2 sb1 = float2(sb2[r1 * 64ul + grp]);
+        acc0 = fma(sb0.x, qx0, fma(sb0.y, sum_x, acc0));
+        acc1 = fma(sb1.x, qx1, fma(sb1.y, sum_x, acc1));
     }
 
-    float t = simd_sum(acc);
+    float t0 = simd_sum(acc0);
+    float t1 = simd_sum(acc1);
     if (lane == 0u) {
-        h[row] += t;
+        h[row + 0u] += t0;
+        h[row + 1u] += t1;
     }
 }
 
@@ -378,12 +362,11 @@ kernel void q3_gemv_q4_k2048_4096(
 
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
+    device const float4* x4_all = (device const float4*)x;
     for (uint g_iter = 0; g_iter < groups_per_lane; ++g_iter) {
-        uint grp = g_iter * 32u + lane;
-        device const float4* x4_grp = (device const float4*)(x + (grp << 6));
-        q4_group8_4rows(
-            weights_u32x4, scales, biases, x4_grp,
-            row_base, params.out_rows, u4_per_row, num_groups, grp,
+        q4_unitstride_4rows(
+            weights_u32x4, scales, biases, x4_all,
+            row_base, params.out_rows, u4_per_row, num_groups, g_iter * 64u, lane,
             acc0, acc1, acc2, acc3);
     }
 
@@ -847,7 +830,7 @@ inline uint simd_router_topk_fast(
 kernel void q3_moe_gate_up_swiglu_q4(
     device const uint4* gu_w_u32x4 [[buffer(0)]],     // [128, 1536, 64] uint4 (interleaved g,u)
     device const bfloat2* gu_sb2 [[buffer(1)]],       // [128, 1536, 32] bfloat2 (scale, bias)
-    device const float* h_norm [[buffer(2)]],         // [2048]
+    device const float* h_norm [[buffer(2)]],         // [2048] (8 KiB -> 100% L1-hot!)
     device const float4* router_logits4 [[buffer(3)]],// [32] float4 = 128 logits
     device uint* topk_ids_out [[buffer(4)]],          // [8] written by TG(0,0)
     device float* topk_weights_out [[buffer(5)]],     // [8] written by TG(0,0)
@@ -855,13 +838,8 @@ kernel void q3_moe_gate_up_swiglu_q4(
     uint2 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
-    threadgroup half4 x_tg[512]; // 4 KiB SRAM keeps L1 100% free for weights!
-    threadgroup uint tg_expert;
+    threadgroup uint tg_expert; // ONLY 4 bytes of SRAM (ZERO 4 KiB x_tg!)
 
-    device const float4* h4 = (device const float4*)h_norm;
-    for (uint i = tid; i < 512u; i += 128u) {
-        x_tg[i] = half4(h4[i]);
-    }
     if (tid < 32u) {
         bool is_master = (tgid.x == 0u && tgid.y == 0u);
         uint e = simd_router_topk_fast(router_logits4, tid, tgid.y, is_master, topk_ids_out, topk_weights_out);
@@ -870,50 +848,49 @@ kernel void q3_moe_gate_up_swiglu_q4(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint sid = tid >> 5;   // 0..3
-    uint lane = tid & 31u; // group = lane (0..31)
+    uint lane = tid & 31u; // 0..31
     uint slot = tgid.y;
     uint out_row = tgid.x * 4u + sid;
 
     uint expert = tg_expert;
-    // 2 contiguous weight rows: g, u!
+    // 2 contiguous weight rows: g, u! 2 x 100% UNIT-STRIDE 512B uint4 bursts, ZERO x_tg SRAM!
     ulong wr0 = ((ulong)expert * (ulong)Q3_MOE_INTER + (ulong)out_row) * 2ul;
     ulong wr1 = wr0 + 1ul;
-    uint u4_off = lane << 1;
+    device const float4* h4_all = (device const float4*)h_norm;
 
-    threadgroup const half4* x4 = x_tg + (lane << 4);
+    float g_acc = 0.0f, u_acc = 0.0f;
+    for (uint half_i = 0; half_i < 2u; ++half_i) {
+        uint u4_idx = half_i * 32u + lane;
+        uint grp = u4_idx >> 1;
 
-    uint4 w0a = gu_w_u32x4[wr0 * 64ul + u4_off];
-    uint4 w1a = gu_w_u32x4[wr1 * 64ul + u4_off];
+        uint4 w0 = gu_w_u32x4[wr0 * 64ul + u4_idx];
+        uint4 w1 = gu_w_u32x4[wr1 * 64ul + u4_idx];
 
-    float q0 = 0.0f, q1 = 0.0f;
-    float sum_x = 0.0f;
+        device const float4* x4 = h4_all + (u4_idx << 3);
+        float q0 = 0.0f, q1 = 0.0f;
+        float sum_x = 0.0f;
 
-    #define STEP_GU2(w0, w1, j0, j1) do { \
-        float4 xa = float4(x4[(j0)]); float4 xb = float4(x4[(j1)]); \
-        sum_x += ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w)); \
-        q0 += q4_word_dot((w0), xa, xb); \
-        q1 += q4_word_dot((w1), xa, xb); \
-    } while (0)
+        #define STEP_GU2(wa, wb, j0, j1) do { \
+            float4 xa = x4[(j0)], xb = x4[(j1)]; \
+            sum_x += ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w)); \
+            q0 += q4_word_dot((wa), xa, xb); \
+            q1 += q4_word_dot((wb), xa, xb); \
+        } while (0)
 
-    STEP_GU2(w0a.x, w1a.x,  0,  1);
-    STEP_GU2(w0a.y, w1a.y,  2,  3);
-    STEP_GU2(w0a.z, w1a.z,  4,  5);
-    STEP_GU2(w0a.w, w1a.w,  6,  7);
+        STEP_GU2(w0.x, w1.x, 0, 1);
+        STEP_GU2(w0.y, w1.y, 2, 3);
+        STEP_GU2(w0.z, w1.z, 4, 5);
+        STEP_GU2(w0.w, w1.w, 6, 7);
+        #undef STEP_GU2
 
-    uint4 w0b = gu_w_u32x4[wr0 * 64ul + u4_off + 1];
-    uint4 w1b = gu_w_u32x4[wr1 * 64ul + u4_off + 1];
+        float2 sb0 = float2(gu_sb2[wr0 * 32ul + grp]);
+        float2 sb1 = float2(gu_sb2[wr1 * 32ul + grp]);
+        g_acc = fma(sb0.x, q0, fma(sb0.y, sum_x, g_acc));
+        u_acc = fma(sb1.x, q1, fma(sb1.y, sum_x, u_acc));
+    }
 
-    STEP_GU2(w0b.x, w1b.x,  8,  9);
-    STEP_GU2(w0b.y, w1b.y, 10, 11);
-    STEP_GU2(w0b.z, w1b.z, 12, 13);
-    STEP_GU2(w0b.w, w1b.w, 14, 15);
-    #undef STEP_GU2
-
-    float2 sb0 = float2(gu_sb2[wr0 * 32ul + lane]);
-    float2 sb1 = float2(gu_sb2[wr1 * 32ul + lane]);
-
-    float g0 = simd_sum(fma(sb0.x, q0, sb0.y * sum_x));
-    float u0 = simd_sum(fma(sb1.x, q1, sb1.y * sum_x));
+    float g0 = simd_sum(g_acc);
+    float u0 = simd_sum(u_acc);
 
     if (lane == 0u) {
         moe_act[slot * Q3_MOE_INTER + out_row] = (g0 / (1.0f + exp2(-g0 * 1.4426950408889634f))) * u0;
@@ -921,14 +898,14 @@ kernel void q3_moe_gate_up_swiglu_q4(
 }
 
 // ----------------------------------------------------------------------------
-// 8. 1024-TG All-8-Experts-In-Parallel uint2 + bfloat4 MoE Down + Residual Add!
-//    1,024 TGs x 256 threads (8 simdgroups = slots 0..7 in parallel, ZERO expert loop!)
-//    Each TG owns 1 row-pair (2 rows), all 8 experts execute simultaneously, reduced in 64B SRAM!
-//    Dispatch: grid = (1024, 1, 1), threadsPerThreadgroup = 256 (8 simdgroups = 8 experts).
+// 8. 2048-TG All-8-Experts-In-Parallel Coalesced MoE Down + bfloat2 sb2 + Residual Add!
+//    2,048 TGs x 256 threads (51.2 TGs/core! 8 simdgroups = slots 0..7 in parallel, ZERO loop!)
+//    Each TG owns 1 row, all 8 experts run simultaneously, reduced in 32B SRAM!
+//    Dispatch: grid = (2048, 1, 1), threadsPerThreadgroup = 256 (8 simdgroups = 8 experts).
 // ----------------------------------------------------------------------------
 kernel void q3_moe_down_weighted_add_q4(
-    device const uint2* down_w_u32x2 [[buffer(0)]],  // [128, 1024, 96] uint2 (2 rows interleaved!)
-    device const bfloat4* down_sb4 [[buffer(1)]],    // [128, 1024, 12] bfloat4(s0, b0, s1, b1)
+    device const uint* down_w_u32 [[buffer(0)]],     // [128, 2048, 96] u32
+    device const bfloat2* down_sb2 [[buffer(1)]],    // [128, 2048, 12] bfloat2(s, b)
     device const float* moe_act [[buffer(2)]],       // [8, 768]
     device const uint* topk_ids [[buffer(3)]],       // [8]
     device const float* topk_weights [[buffer(4)]],  // [8]
@@ -936,11 +913,11 @@ kernel void q3_moe_down_weighted_add_q4(
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
-    threadgroup float2 tg_part[8];
+    threadgroup float tg_part[8];
 
     uint slot = tid >> 5;  // 0..7 -> ONE expert per simdgroup, ZERO loop!
     uint lane = tid & 31u; // 0..31
-    uint rp = tgid;        // 0..1023 -> rows (2*rp, 2*rp+1)
+    uint row = tgid;       // 0..2047
 
     uint expert = topk_ids[slot];
     float w_expert = topk_weights[slot];
@@ -949,54 +926,48 @@ kernel void q3_moe_down_weighted_add_q4(
     uint grp1 = (lane + 32u) >> 3;
     uint grp2 = (lane + 64u) >> 3;
 
-    ulong cur_rp = (ulong)expert * 1024ul + (ulong)rp;
-    ulong cur_wb = cur_rp * 96ul + (ulong)lane;
-    ulong sb_base = cur_rp * 12ul;
+    ulong r = (ulong)expert * (ulong)Q3_HIDDEN + (ulong)row;
+    ulong w_base = r * 96ul + (ulong)lane;
+    ulong sb_base = r * 12ul;
 
-    uint2 p0 = down_w_u32x2[cur_wb + 0u];
-    uint2 p1 = down_w_u32x2[cur_wb + 32u];
-    uint2 p2 = down_w_u32x2[cur_wb + 64u];
-    float4 sb0 = float4(down_sb4[sb_base + grp0]);
-    float4 sb1 = float4(down_sb4[sb_base + grp1]);
-    float4 sb2 = float4(down_sb4[sb_base + grp2]);
+    uint p0 = down_w_u32[w_base + 0u];
+    uint p1 = down_w_u32[w_base + 32u];
+    uint p2 = down_w_u32[w_base + 64u];
+    float2 sb0 = float2(down_sb2[sb_base + grp0]);
+    float2 sb1 = float2(down_sb2[sb_base + grp1]);
+    float2 sb2 = float2(down_sb2[sb_base + grp2]);
 
     device const float4* act4 = (device const float4*)(moe_act + slot * Q3_MOE_INTER);
-
-    float part0 = 0.0f, part1 = 0.0f;
+    float part = 0.0f;
     {
         uint x4_i = lane << 1;
         float4 xa = act4[x4_i], xb = act4[x4_i + 1u];
         float sx = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
-        part0 = fma(sb0.x, q4_word_dot(p0.x, xa, xb), fma(sb0.y, sx, part0));
-        part1 = fma(sb0.z, q4_word_dot(p0.y, xa, xb), fma(sb0.w, sx, part1));
+        part = fma(sb0.x, q4_word_dot(p0, xa, xb), fma(sb0.y, sx, part));
     }
     {
         uint x4_i = (lane + 32u) << 1;
         float4 xa = act4[x4_i], xb = act4[x4_i + 1u];
         float sx = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
-        part0 = fma(sb1.x, q4_word_dot(p1.x, xa, xb), fma(sb1.y, sx, part0));
-        part1 = fma(sb1.z, q4_word_dot(p1.y, xa, xb), fma(sb1.w, sx, part1));
+        part = fma(sb1.x, q4_word_dot(p1, xa, xb), fma(sb1.y, sx, part));
     }
     {
         uint x4_i = (lane + 64u) << 1;
         float4 xa = act4[x4_i], xb = act4[x4_i + 1u];
         float sx = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
-        part0 = fma(sb2.x, q4_word_dot(p2.x, xa, xb), fma(sb2.y, sx, part0));
-        part1 = fma(sb2.z, q4_word_dot(p2.y, xa, xb), fma(sb2.w, sx, part1));
+        part = fma(sb2.x, q4_word_dot(p2, xa, xb), fma(sb2.y, sx, part));
     }
 
-    float t0 = simd_sum(part0) * w_expert;
-    float t1 = simd_sum(part1) * w_expert;
+    float t = simd_sum(part) * w_expert;
     if (lane == 0u) {
-        tg_part[slot] = float2(t0, t1);
+        tg_part[slot] = t;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid == 0u) {
-        float2 sum_pair = (tg_part[0] + tg_part[1]) + (tg_part[2] + tg_part[3])
-                        + (tg_part[4] + tg_part[5]) + (tg_part[6] + tg_part[7]);
-        h[rp * 2u + 0u] += sum_pair.x;
-        h[rp * 2u + 1u] += sum_pair.y;
+        float sum = (tg_part[0] + tg_part[1]) + (tg_part[2] + tg_part[3])
+                  + (tg_part[4] + tg_part[5]) + (tg_part[6] + tg_part[7]);
+        h[row] += sum;
     }
 }
 

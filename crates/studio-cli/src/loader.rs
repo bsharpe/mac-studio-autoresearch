@@ -62,21 +62,6 @@ enum PackJob {
         groups_per_row: usize,
         dst_offset: usize,
     },
-    /// Interleave pairs of consecutive rows of MoE down_proj into uint2: [128*1024, 96] uint2
-    InterleavePairColsU32 {
-        src: TensorSliceLoc,
-        num_pairs: usize,
-        cols_u32: usize,
-        dst_offset: usize,
-    },
-    /// Interleave pairs of consecutive rows of (scales, biases) into bfloat4(s0,b0,s1,b1): [128*1024, 12] bfloat4
-    InterleavePairSb4 {
-        scales: TensorSliceLoc,
-        biases: TensorSliceLoc,
-        num_pairs: usize,
-        groups_per_row: usize,
-        dst_offset: usize,
-    },
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -264,48 +249,19 @@ pub fn load_qwen3_engine(
         consumed.insert(os);
         consumed.insert(ob);
 
-        // 2d. 2-row interleaved uint2 + bfloat4(s0,b0,s1,b1) for MoE down_proj!
-        //     Split across 4 chunks of 32 experts for fast 12-core parallel packing.
-        let dw = format!("{p}.mlp.switch_mlp.down_proj.weight");
+        // 2d. Raw 256B-aligned MoE down_proj.weight + interleaved bfloat2 (scale, bias) sb2!
         let ds = format!("{p}.mlp.switch_mlp.down_proj.scales");
         let db = format!("{p}.mlp.switch_mlp.down_proj.biases");
-        let (l_dw, l_ds, l_db) = (loc_of(&dw)?, loc_of(&ds)?, loc_of(&db)?);
-        let d_pairs = 128usize * 1024usize;
-        let d_cols_u32 = 96usize;
-        assert_eq!(l_dw.len, d_pairs * 2 * d_cols_u32 * 4);
-        let dw_off = alloc_slot(l_dw.len);
-        let d_chunks = 4usize;
-        let pairs_per_chunk = d_pairs / d_chunks;
-        for c in 0..d_chunks {
-            let byte_off = c * pairs_per_chunk * 2 * d_cols_u32 * 4;
-            let byte_len = pairs_per_chunk * 2 * d_cols_u32 * 4;
-            jobs.push(PackJob::InterleavePairColsU32 {
-                src: TensorSliceLoc {
-                    shard_idx: l_dw.shard_idx,
-                    src_start: l_dw.src_start + byte_off,
-                    len: byte_len,
-                },
-                num_pairs: pairs_per_chunk,
-                cols_u32: d_cols_u32,
-                dst_offset: dw_off + byte_off,
-            });
-        }
-        offsets.insert(format!("{p}.mlp.switch_mlp.down_packed.weight"), dw_off);
-
-        let d_groups = 12usize;
-        assert_eq!(l_ds.len, d_pairs * 2 * d_groups * 2);
-        let d_sb4_off = alloc_slot(l_ds.len + l_db.len);
-        jobs.push(PackJob::InterleavePairSb4 {
+        let (l_ds, l_db) = (loc_of(&ds)?, loc_of(&db)?);
+        let d_sb2_off = alloc_slot(l_ds.len + l_db.len);
+        jobs.push(PackJob::InterleaveSb2 {
             scales: l_ds,
             biases: l_db,
-            num_pairs: d_pairs,
-            groups_per_row: d_groups,
-            dst_offset: d_sb4_off,
+            dst_offset: d_sb2_off,
         });
-        offsets.insert(format!("{p}.mlp.switch_mlp.down_packed.sb4"), d_sb4_off);
-        for name in [dw, ds, db] {
-            consumed.insert(name);
-        }
+        offsets.insert(format!("{p}.mlp.switch_mlp.down_packed.sb2"), d_sb2_off);
+        consumed.insert(ds);
+        consumed.insert(db);
     }
 
     // Copy all remaining tensors raw with 256-byte alignment
@@ -498,54 +454,6 @@ pub fn load_qwen3_engine(
                                 }
                             }
                         }
-                        PackJob::InterleavePairColsU32 {
-                            src,
-                            num_pairs,
-                            cols_u32,
-                            dst_offset,
-                        } => {
-                            let s = slice_of(src);
-                            unsafe {
-                                let src_u32 = s.as_ptr() as *const u32;
-                                let dst_u32 = (dst_base + dst_offset) as *mut u32;
-                                for p in 0..num_pairs {
-                                    let r0 = src_u32.add((p * 2) * cols_u32);
-                                    let r1 = src_u32.add((p * 2 + 1) * cols_u32);
-                                    let out = dst_u32.add(p * cols_u32 * 2);
-                                    for c in 0..cols_u32 {
-                                        *out.add(c * 2) = *r0.add(c);
-                                        *out.add(c * 2 + 1) = *r1.add(c);
-                                    }
-                                }
-                            }
-                        }
-                        PackJob::InterleavePairSb4 {
-                            scales,
-                            biases,
-                            num_pairs,
-                            groups_per_row,
-                            dst_offset,
-                        } => {
-                            let (ss, bs) = (slice_of(scales), slice_of(biases));
-                            unsafe {
-                                let s_u16 = ss.as_ptr() as *const u16;
-                                let b_u16 = bs.as_ptr() as *const u16;
-                                let dst = (dst_base + dst_offset) as *mut u16;
-                                for p in 0..num_pairs {
-                                    let s0 = s_u16.add((p * 2) * groups_per_row);
-                                    let b0 = b_u16.add((p * 2) * groups_per_row);
-                                    let s1 = s_u16.add((p * 2 + 1) * groups_per_row);
-                                    let b1 = b_u16.add((p * 2 + 1) * groups_per_row);
-                                    let out = dst.add(p * groups_per_row * 4);
-                                    for g in 0..groups_per_row {
-                                        *out.add(g * 4 + 0) = *s0.add(g);
-                                        *out.add(g * 4 + 1) = *b0.add(g);
-                                        *out.add(g * 4 + 2) = *s1.add(g);
-                                        *out.add(g * 4 + 3) = *b1.add(g);
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
             });
@@ -584,8 +492,8 @@ pub fn load_qwen3_engine(
         let gu_sb2 = addr_of(&format!("{p}.mlp.switch_mlp.gate_up_packed.sb2"))?;
         let o_w = addr_of(&format!("{p}.self_attn.o_proj.weight"))?;
         let o_sb2 = addr_of(&format!("{p}.self_attn.o_proj.sb2"))?;
-        let dn_w = addr_of(&format!("{p}.mlp.switch_mlp.down_packed.weight"))?;
-        let dn_sb4 = addr_of(&format!("{p}.mlp.switch_mlp.down_packed.sb4"))?;
+        let dn_w = addr_of(&format!("{p}.mlp.switch_mlp.down_proj.weight"))?;
+        let dn_sb2 = addr_of(&format!("{p}.mlp.switch_mlp.down_packed.sb2"))?;
 
         addrs.layers[l] = Q3LayerAddrs {
             input_layernorm: addr_of(&format!("{p}.input_layernorm.weight"))?,
@@ -614,11 +522,11 @@ pub fn load_qwen3_engine(
                 biases: gu_sb2,
             },
             moe_up_proj: Q3QuantTensorAddrs::default(),
-            // moe_down_proj stores 2-row interleaved uint2 weights + bfloat4(s0,b0,s1,b1) in scales!
+            // moe_down_proj stores raw 256B-aligned u32 weights + interleaved bfloat2 sb2 in scales!
             moe_down_proj: Q3QuantTensorAddrs {
                 weight: dn_w,
-                scales: dn_sb4,
-                biases: dn_sb4,
+                scales: dn_sb2,
+                biases: dn_sb2,
             },
         };
     }
