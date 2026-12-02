@@ -63,12 +63,30 @@ impl Default for Q3ModelAddrs {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, Default)]
 pub struct Q3StepOutput {
     pub next_token_id: u32,
     pub gpu_feedback_ms: f64,
     pub host_wall_ms: f64,
     pub counter_delta_ticks: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Serialize, Default)]
+pub struct Q3StageProfile {
+    pub total_gpu_ms: f64,
+    pub embed_ms: f64,
+    pub rms_norm_ms: f64,
+    pub qkv_proj_ms: f64,
+    pub qk_rope_kv_ms: f64,
+    pub gqa_attn_ms: f64,
+    pub o_proj_ms: f64,
+    pub router_q8_ms: f64,
+    pub moe_gate_up_ms: f64,
+    pub moe_down_ms: f64,
+    pub lm_head_ms: f64,
+    pub argmax_ms: f64,
+    pub accounted_ms: f64,
 }
 
 unsafe extern "C" {
@@ -103,6 +121,15 @@ unsafe extern "C" {
         compute_logits: bool,
         capture_trace: bool,
         out_step: *mut Q3StepOutput,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> c_int;
+
+    fn studio_qwen3_profile_token(
+        engine: *mut StudioQwen3Engine,
+        token_id: u32,
+        pos: u32,
+        out_profile: *mut Q3StageProfile,
         err_buf: *mut c_char,
         err_buf_len: usize,
     ) -> c_int;
@@ -252,6 +279,29 @@ impl Qwen3Metal4Engine {
             return Err(Metal4Error::Runtime(cstr_from_buf(&err_buf)));
         }
         Ok(out)
+    }
+
+    pub fn profile_token(
+        &mut self,
+        token_id: u32,
+        pos: u32,
+    ) -> Result<Q3StageProfile, Metal4Error> {
+        let mut prof = Q3StageProfile::default();
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe {
+            studio_qwen3_profile_token(
+                self.raw,
+                token_id,
+                pos,
+                &mut prof,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(Metal4Error::Runtime(cstr_from_buf(&err_buf)));
+        }
+        Ok(prof)
     }
 
     pub fn logits(&self) -> &[f32] {

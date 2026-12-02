@@ -36,13 +36,14 @@ fn main() -> Result<()> {
         "probe" => cmd_probe(json_mode),
         "inspect-model" => cmd_inspect_model(json_mode),
         "parity" => cmd_parity(json_mode),
+        "profile" => cmd_profile(json_mode),
         "bench" => {
             let decode_tokens = parse_usize_flag(&args, "--tokens").unwrap_or(256);
             let max_seq_len = parse_usize_flag(&args, "--max-seq-len").unwrap_or(131_072) as u32;
             cmd_bench(json_mode, decode_tokens, max_seq_len)
         }
         other => bail!(
-            "unknown subcommand '{other}'. Usage: studio [probe|inspect-model|parity|bench] [--json]"
+            "unknown subcommand '{other}'. Usage: studio [probe|inspect-model|parity|profile|bench] [--json]"
         ),
     }
 }
@@ -210,6 +211,82 @@ fn cmd_parity(json_mode: bool) -> Result<()> {
             report.total_steps,
             report.max_topk_logit_abs_err
         );
+    }
+    Ok(())
+}
+
+fn cmd_profile(json_mode: bool) -> Result<()> {
+    let cwd = env::current_dir()?;
+    let (mut engine, _) = loader::load_qwen3_engine(Path::new(&cwd), 2048)?;
+    // Warmup 8 steps so GPU clocks are boosted
+    for i in 0..8u32 {
+        let _ = engine.forward_token(100 + i, i, true, false)?;
+    }
+    // Average across 16 profiled decode steps
+    let iters = 16u32;
+    let mut avg = studio_metal::qwen3::Q3StageProfile::default();
+    for i in 0..iters {
+        let p = engine.profile_token(200 + i, 8 + i)?;
+        avg.total_gpu_ms += p.total_gpu_ms;
+        avg.embed_ms += p.embed_ms;
+        avg.rms_norm_ms += p.rms_norm_ms;
+        avg.qkv_proj_ms += p.qkv_proj_ms;
+        avg.qk_rope_kv_ms += p.qk_rope_kv_ms;
+        avg.gqa_attn_ms += p.gqa_attn_ms;
+        avg.o_proj_ms += p.o_proj_ms;
+        avg.router_q8_ms += p.router_q8_ms;
+        avg.moe_gate_up_ms += p.moe_gate_up_ms;
+        avg.moe_down_ms += p.moe_down_ms;
+        avg.lm_head_ms += p.lm_head_ms;
+        avg.argmax_ms += p.argmax_ms;
+        avg.accounted_ms += p.accounted_ms;
+    }
+    let d = iters as f64;
+    avg.total_gpu_ms /= d;
+    avg.embed_ms /= d;
+    avg.rms_norm_ms /= d;
+    avg.qkv_proj_ms /= d;
+    avg.qk_rope_kv_ms /= d;
+    avg.gqa_attn_ms /= d;
+    avg.o_proj_ms /= d;
+    avg.router_q8_ms /= d;
+    avg.moe_gate_up_ms /= d;
+    avg.moe_down_ms /= d;
+    avg.lm_head_ms /= d;
+    avg.argmax_ms /= d;
+    avg.accounted_ms /= d;
+
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&avg)?);
+    } else {
+        println!(
+            "Metal 4 MTL4CounterHeap Per-Stage Profile (avg of {iters} decode steps, total={:.3} ms = {:.1} tok/s):",
+            avg.total_gpu_ms,
+            1000.0 / avg.total_gpu_ms.max(1e-6)
+        );
+        let rows: [(&str, f64, f64); 11] = [
+            ("moe_gate_up (48x8x2)", avg.moe_gate_up_ms, 679.48),
+            ("moe_down    (48x8)", avg.moe_down_ms, 339.74),
+            ("qkv_proj    (48x3)", avg.qkv_proj_ms, 283.12),
+            ("o_proj      (48)", avg.o_proj_ms, 226.49),
+            ("lm_head     (152k)", avg.lm_head_ms, 175.03),
+            ("router_q8   (48)", avg.router_q8_ms, 13.37),
+            ("rms_norm    (97)", avg.rms_norm_ms, 0.0),
+            ("qk_rope_kv  (48)", avg.qk_rope_kv_ms, 0.0),
+            ("gqa_attn    (48)", avg.gqa_attn_ms, 0.0),
+            ("argmax      (152k)", avg.argmax_ms, 0.0),
+            ("embed_q4    (1)", avg.embed_ms, 0.0),
+        ];
+        println!("  {:22} {:>8} {:>7} {:>10} {:>10}", "Stage", "Time(ms)", "Share", "WeightsMB", "Eff GB/s");
+        for (name, ms, mb) in rows {
+            let pct = (ms / avg.total_gpu_ms.max(1e-6)) * 100.0;
+            let gbps = if mb > 0.0 && ms > 1e-6 { mb / ms } else { 0.0 };
+            if mb > 0.0 {
+                println!("  {:22} {:8.3} {:6.1}% {:10.1} {:10.1}", name, ms, pct, mb, gbps);
+            } else {
+                println!("  {:22} {:8.3} {:6.1}% {:>10} {:>10}", name, ms, pct, "-", "-");
+            }
+        }
     }
     Ok(())
 }

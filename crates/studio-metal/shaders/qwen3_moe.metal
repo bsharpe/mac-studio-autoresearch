@@ -103,25 +103,325 @@ struct GemvQ4Params {
     uint add_residual; // 0 = overwrite y, 1 = y += dot
 };
 
-inline float dot_u32_q4_group8(uint4 w0, uint4 w1, float s, float b, const thread float* xv) {
-    float acc = 0.0f;
-    // Unpack 8 u32 words (64 nibbles) with fma(q, s, b)
-    uint words[8] = { w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w };
-    for (uint k = 0; k < 8u; ++k) {
-        uint p = words[k];
-        uint base = k << 3;
-        float4 x0 = float4(xv[base + 0], xv[base + 1], xv[base + 2], xv[base + 3]);
-        float4 x1 = float4(xv[base + 4], xv[base + 5], xv[base + 6], xv[base + 7]);
-        float4 q0 = float4(float((p >>  0) & 0xFu), float((p >>  4) & 0xFu),
-                           float((p >>  8) & 0xFu), float((p >> 12) & 0xFu));
-        float4 q1 = float4(float((p >> 16) & 0xFu), float((p >> 20) & 0xFu),
-                           float((p >> 24) & 0xFu), float((p >> 28) & 0xFu));
-        // Rearranged: dot(q*s + b, x) = s * dot(q, x) + b * sum(x) -> saves 8 FMAs per word!
-        float sx = (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w);
-        float qx = dot(q0, x0) + dot(q1, x1);
-        acc = fma(s, qx, fma(b, sx, acc));
+inline float q4_word_dot(uint p, float4 x0, float4 x1) {
+    float4 q0 = float4(
+        float(p & 0xFu),
+        float((p >> 4) & 0xFu),
+        float((p >> 8) & 0xFu),
+        float((p >> 12) & 0xFu));
+    float4 q1 = float4(
+        float((p >> 16) & 0xFu),
+        float((p >> 20) & 0xFu),
+        float((p >> 24) & 0xFu),
+        float(p >> 28));
+    return dot(q0, x0) + dot(q1, x1);
+}
+
+inline void q4_group8_4rows(
+    device const uint4* weights_u32x4,
+    device const bfloat* scales,
+    device const bfloat* biases,
+    device const float4* x4_grp,
+    uint row_base,
+    uint out_rows,
+    uint u4_per_row,
+    uint num_groups,
+    uint grp,
+    thread float& acc0,
+    thread float& acc1,
+    thread float& acc2,
+    thread float& acc3)
+{
+    uint u4_off = grp << 1;
+    bool r1_ok = (row_base + 1u < out_rows);
+    bool r2_ok = (row_base + 2u < out_rows);
+    bool r3_ok = (row_base + 3u < out_rows);
+
+    ulong r0 = row_base;
+    ulong r1 = r1_ok ? (row_base + 1u) : r0;
+    ulong r2 = r2_ok ? (row_base + 2u) : r0;
+    ulong r3 = r3_ok ? (row_base + 3u) : r0;
+
+    // First half of group (32 weights = 4 u32 words = 1 uint4 per row)
+    uint4 w0a = weights_u32x4[r0 * u4_per_row + u4_off];
+    uint4 w1a = weights_u32x4[r1 * u4_per_row + u4_off];
+    uint4 w2a = weights_u32x4[r2 * u4_per_row + u4_off];
+    uint4 w3a = weights_u32x4[r3 * u4_per_row + u4_off];
+
+    float qx0 = 0.0f, qx1 = 0.0f, qx2 = 0.0f, qx3 = 0.0f;
+    float sum_x = 0.0f;
+
+    {
+        float4 xa = x4_grp[0], xb = x4_grp[1];
+        sum_x += (xa.x + xa.y + xa.z + xa.w) + (xb.x + xb.y + xb.z + xb.w);
+        qx0 += q4_word_dot(w0a.x, xa, xb);
+        qx1 += q4_word_dot(w1a.x, xa, xb);
+        qx2 += q4_word_dot(w2a.x, xa, xb);
+        qx3 += q4_word_dot(w3a.x, xa, xb);
     }
-    return acc;
+    {
+        float4 xa = x4_grp[2], xb = x4_grp[3];
+        sum_x += (xa.x + xa.y + xa.z + xa.w) + (xb.x + xb.y + xb.z + xb.w);
+        qx0 += q4_word_dot(w0a.y, xa, xb);
+        qx1 += q4_word_dot(w1a.y, xa, xb);
+        qx2 += q4_word_dot(w2a.y, xa, xb);
+        qx3 += q4_word_dot(w3a.y, xa, xb);
+    }
+    {
+        float4 xa = x4_grp[4], xb = x4_grp[5];
+        sum_x += (xa.x + xa.y + xa.z + xa.w) + (xb.x + xb.y + xb.z + xb.w);
+        qx0 += q4_word_dot(w0a.z, xa, xb);
+        qx1 += q4_word_dot(w1a.z, xa, xb);
+        qx2 += q4_word_dot(w2a.z, xa, xb);
+        qx3 += q4_word_dot(w3a.z, xa, xb);
+    }
+    {
+        float4 xa = x4_grp[6], xb = x4_grp[7];
+        sum_x += (xa.x + xa.y + xa.z + xa.w) + (xb.x + xb.y + xb.z + xb.w);
+        qx0 += q4_word_dot(w0a.w, xa, xb);
+        qx1 += q4_word_dot(w1a.w, xa, xb);
+        qx2 += q4_word_dot(w2a.w, xa, xb);
+        qx3 += q4_word_dot(w3a.w, xa, xb);
+    }
+
+    // Second half of group (32 weights = 4 u32 words = 1 uint4 per row)
+    uint4 w0b = weights_u32x4[r0 * u4_per_row + u4_off + 1];
+    uint4 w1b = weights_u32x4[r1 * u4_per_row + u4_off + 1];
+    uint4 w2b = weights_u32x4[r2 * u4_per_row + u4_off + 1];
+    uint4 w3b = weights_u32x4[r3 * u4_per_row + u4_off + 1];
+
+    {
+        float4 xa = x4_grp[8], xb = x4_grp[9];
+        sum_x += (xa.x + xa.y + xa.z + xa.w) + (xb.x + xb.y + xb.z + xb.w);
+        qx0 += q4_word_dot(w0b.x, xa, xb);
+        qx1 += q4_word_dot(w1b.x, xa, xb);
+        qx2 += q4_word_dot(w2b.x, xa, xb);
+        qx3 += q4_word_dot(w3b.x, xa, xb);
+    }
+    {
+        float4 xa = x4_grp[10], xb = x4_grp[11];
+        sum_x += (xa.x + xa.y + xa.z + xa.w) + (xb.x + xb.y + xb.z + xb.w);
+        qx0 += q4_word_dot(w0b.y, xa, xb);
+        qx1 += q4_word_dot(w1b.y, xa, xb);
+        qx2 += q4_word_dot(w2b.y, xa, xb);
+        qx3 += q4_word_dot(w3b.y, xa, xb);
+    }
+    {
+        float4 xa = x4_grp[12], xb = x4_grp[13];
+        sum_x += (xa.x + xa.y + xa.z + xa.w) + (xb.x + xb.y + xb.z + xb.w);
+        qx0 += q4_word_dot(w0b.z, xa, xb);
+        qx1 += q4_word_dot(w1b.z, xa, xb);
+        qx2 += q4_word_dot(w2b.z, xa, xb);
+        qx3 += q4_word_dot(w3b.z, xa, xb);
+    }
+    {
+        float4 xa = x4_grp[14], xb = x4_grp[15];
+        sum_x += (xa.x + xa.y + xa.z + xa.w) + (xb.x + xb.y + xb.z + xb.w);
+        qx0 += q4_word_dot(w0b.w, xa, xb);
+        qx1 += q4_word_dot(w1b.w, xa, xb);
+        qx2 += q4_word_dot(w2b.w, xa, xb);
+        qx3 += q4_word_dot(w3b.w, xa, xb);
+    }
+
+    acc0 = fma(float(scales[r0 * num_groups + grp]), qx0, fma(float(biases[r0 * num_groups + grp]), sum_x, acc0));
+    acc1 = fma(float(scales[r1 * num_groups + grp]), qx1, fma(float(biases[r1 * num_groups + grp]), sum_x, acc1));
+    acc2 = fma(float(scales[r2 * num_groups + grp]), qx2, fma(float(biases[r2 * num_groups + grp]), sum_x, acc2));
+    acc3 = fma(float(scales[r3 * num_groups + grp]), qx3, fma(float(biases[r3 * num_groups + grp]), sum_x, acc3));
+}
+
+// Helper: compute inv_rms of a 2048-element float vector cooperatively in a 128- or 256-thread TG.
+inline float tg_compute_inv_rms_2048(
+    device const float* h,
+    float eps,
+    uint tid,
+    uint tg_size,
+    threadgroup float* tg_sums)
+{
+    device const float4* h4 = (device const float4*)h;
+    float sum_sq = 0.0f;
+    for (uint i = tid; i < 512u; i += tg_size) {
+        float4 v = h4[i];
+        sum_sq += dot(v, v);
+    }
+    sum_sq = simd_sum(sum_sq);
+    uint lane = tid & 31u;
+    uint sid = tid >> 5;
+    if (lane == 0u) tg_sums[sid] = sum_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint num_sg = tg_size >> 5;
+    float total = 0.0f;
+    for (uint s = 0; s < num_sg; ++s) total += tg_sums[s];
+    return rsqrt(total * (1.0f / 2048.0f) + eps);
+}
+
+// ----------------------------------------------------------------------------
+// 3b. Fused input_layernorm + Q/K/V 4-bit GEMV (256 threads = 8 sg x 2 rows = 16 rows/TG)
+//     Amortizes inv_rms + 4 KiB bfloat4 SRAM x_tg across 8 simdgroups -> 320 TGs!
+//     Dispatch: grid = (5120 / 16 = 320), threadsPerThreadgroup = 256.
+// ----------------------------------------------------------------------------
+kernel void q3_fused_rms_qkv_q4(
+    device const float* h [[buffer(0)]],
+    device const bfloat* norm_w [[buffer(1)]],
+    device const uint4* q_w [[buffer(2)]],
+    device const bfloat* q_s [[buffer(3)]],
+    device const bfloat* q_b [[buffer(4)]],
+    device const uint4* k_w [[buffer(5)]],
+    device const bfloat* k_s [[buffer(6)]],
+    device const bfloat* k_b [[buffer(7)]],
+    device const uint4* v_w [[buffer(8)]],
+    device const bfloat* v_s [[buffer(9)]],
+    device const bfloat* v_b [[buffer(10)]],
+    device float* q_out [[buffer(11)]],
+    device float* k_out [[buffer(12)]],
+    device float* v_out [[buffer(13)]],
+    constant RmsNormParams& rms_p [[buffer(14)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float tg_sums[8];
+    threadgroup half4 x_tg[512]; // 2048 halfs = 4 KiB SRAM (10-bit mantissa on RMS-normalized h!)
+
+    float inv_rms = tg_compute_inv_rms_2048(h, rms_p.eps, tid, 256u, tg_sums);
+
+    device const float4* h4_all = (device const float4*)h;
+    device const bfloat4* nw4_all = (device const bfloat4*)norm_w;
+    for (uint i = tid; i < 512u; i += 256u) {
+        x_tg[i] = half4(h4_all[i] * (float4(nw4_all[i]) * inv_rms));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint sid = tid >> 5;   // 0..7
+    uint lane = tid & 31u; // group = lane (0..31)
+    uint g_row = (tgid * 8u + sid) * 2u;
+
+    device const uint4* w_ptr;
+    device const bfloat* s_ptr;
+    device const bfloat* b_ptr;
+    device float* y_ptr;
+    uint local_row;
+
+    if (g_row < 4096u) {
+        w_ptr = q_w; s_ptr = q_s; b_ptr = q_b; y_ptr = q_out; local_row = g_row;
+    } else if (g_row < 4608u) {
+        w_ptr = k_w; s_ptr = k_s; b_ptr = k_b; y_ptr = k_out; local_row = g_row - 4096u;
+    } else {
+        w_ptr = v_w; s_ptr = v_s; b_ptr = v_b; y_ptr = v_out; local_row = g_row - 4608u;
+    }
+
+    uint u4_off = lane << 1;
+    ulong r0 = (ulong)local_row;
+    ulong r1 = r0 + 1ul;
+    uint4 w0a = w_ptr[r0 * 64ul + u4_off];
+    uint4 w1a = w_ptr[r1 * 64ul + u4_off];
+
+    threadgroup const half4* x4 = x_tg + (lane << 4);
+
+    float qx0 = 0.0f, qx1 = 0.0f;
+    float sum_x = 0.0f;
+
+    #define STEP_QKV2(wa, wb, j0, j1) do { \
+        float4 xa = float4(x4[(j0)]); float4 xb = float4(x4[(j1)]); \
+        sum_x += (xa.x + xa.y + xa.z + xa.w) + (xb.x + xb.y + xb.z + xb.w); \
+        qx0 += q4_word_dot((wa), xa, xb); \
+        qx1 += q4_word_dot((wb), xa, xb); \
+    } while (0)
+
+    STEP_QKV2(w0a.x, w1a.x,  0,  1);
+    STEP_QKV2(w0a.y, w1a.y,  2,  3);
+    STEP_QKV2(w0a.z, w1a.z,  4,  5);
+    STEP_QKV2(w0a.w, w1a.w,  6,  7);
+
+    uint4 w0b = w_ptr[r0 * 64ul + u4_off + 1];
+    uint4 w1b = w_ptr[r1 * 64ul + u4_off + 1];
+
+    STEP_QKV2(w0b.x, w1b.x,  8,  9);
+    STEP_QKV2(w0b.y, w1b.y, 10, 11);
+    STEP_QKV2(w0b.z, w1b.z, 12, 13);
+    STEP_QKV2(w0b.w, w1b.w, 14, 15);
+    #undef STEP_QKV2
+
+    ulong sb0 = r0 * 32ul + lane;
+    ulong sb1 = r1 * 32ul + lane;
+    float v0 = simd_sum(fma(float(s_ptr[sb0]), qx0, float(b_ptr[sb0]) * sum_x));
+    float v1 = simd_sum(fma(float(s_ptr[sb1]), qx1, float(b_ptr[sb1]) * sum_x));
+    if (lane == 0u) {
+        y_ptr[local_row + 0u] = v0;
+        y_ptr[local_row + 1u] = v1;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 3c. High-occupancy 2-row/simdgroup 4-bit GEMV for o_proj (2048 x 4096) + residual add
+//     Stages attn_out (softmax-weighted V, bounded range) into 8 KiB half4 SRAM!
+//     Dispatch: grid = (2048 / 8 = 256), threadsPerThreadgroup = 128.
+// ----------------------------------------------------------------------------
+kernel void q3_oproj_q4_add_residual(
+    device const uint4* weights_u32x4 [[buffer(0)]], // [2048, 128] uint4
+    device const bfloat* scales [[buffer(1)]],       // [2048, 64]
+    device const bfloat* biases [[buffer(2)]],       // [2048, 64]
+    device const float* attn_out [[buffer(3)]],      // [4096]
+    device float* h [[buffer(4)]],                   // [2048]
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup half4 x_tg[1024]; // 4096 halfs = 8 KiB SRAM (10-bit mantissa)
+    device const float4* a4 = (device const float4*)attn_out;
+    for (uint i = tid; i < 1024u; i += 128u) {
+        x_tg[i] = half4(a4[i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint sid = tid >> 5;   // 0..3
+    uint lane = tid & 31u;
+    uint row = (tgid * 4u + sid) * 2u;
+    if (row >= Q3_HIDDEN) return;
+
+    ulong r0 = (ulong)row;
+    ulong r1 = r0 + 1ul;
+    float acc0 = 0.0f, acc1 = 0.0f;
+
+    for (uint g_iter = 0; g_iter < 2u; ++g_iter) {
+        uint grp = g_iter * 32u + lane;
+        uint u4_off = grp << 1;
+        uint4 w0a = weights_u32x4[r0 * 128ul + u4_off];
+        uint4 w1a = weights_u32x4[r1 * 128ul + u4_off];
+        threadgroup const half4* x4 = x_tg + (grp << 4);
+
+        float qx0 = 0.0f, qx1 = 0.0f;
+        float sum_x = 0.0f;
+        #define STEP_O2(wa, wb, j0, j1) do { \
+            float4 xa = float4(x4[(j0)]); float4 xb = float4(x4[(j1)]); \
+            sum_x += (xa.x + xa.y + xa.z + xa.w) + (xb.x + xb.y + xb.z + xb.w); \
+            qx0 += q4_word_dot((wa), xa, xb); \
+            qx1 += q4_word_dot((wb), xa, xb); \
+        } while (0)
+
+        STEP_O2(w0a.x, w1a.x,  0,  1);
+        STEP_O2(w0a.y, w1a.y,  2,  3);
+        STEP_O2(w0a.z, w1a.z,  4,  5);
+        STEP_O2(w0a.w, w1a.w,  6,  7);
+
+        uint4 w0b = weights_u32x4[r0 * 128ul + u4_off + 1];
+        uint4 w1b = weights_u32x4[r1 * 128ul + u4_off + 1];
+
+        STEP_O2(w0b.x, w1b.x,  8,  9);
+        STEP_O2(w0b.y, w1b.y, 10, 11);
+        STEP_O2(w0b.z, w1b.z, 12, 13);
+        STEP_O2(w0b.w, w1b.w, 14, 15);
+        #undef STEP_O2
+
+        ulong sb0 = r0 * 64ul + grp;
+        ulong sb1 = r1 * 64ul + grp;
+        acc0 = fma(float(scales[sb0]), qx0, fma(float(biases[sb0]), sum_x, acc0));
+        acc1 = fma(float(scales[sb1]), qx1, fma(float(biases[sb1]), sum_x, acc1));
+    }
+
+    float t0 = simd_sum(acc0);
+    float t1 = simd_sum(acc1);
+    if (lane == 0u) {
+        h[row + 0u] += t0;
+        h[row + 1u] += t1;
+    }
 }
 
 kernel void q3_gemv_q4_k2048_4096(
@@ -134,69 +434,24 @@ kernel void q3_gemv_q4_k2048_4096(
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
-    uint sid = tid >> 5;       // 0..3
-    uint lane = tid & 31u;     // 0..31
+    uint sid = tid >> 5;
+    uint lane = tid & 31u;
     uint row_base = (tgid * 4u + sid) * 4u;
     if (row_base >= params.out_rows) return;
 
-    uint num_groups = params.in_cols >> 6; // 32 or 64
-    uint u4_per_row = params.in_cols >> 5; // 64 (for 2048) or 128 (for 4096)
-    uint groups_per_lane = num_groups >> 5; // 1 (for 2048) or 2 (for 4096)
+    uint num_groups = params.in_cols >> 6;
+    uint u4_per_row = params.in_cols >> 5;
+    uint groups_per_lane = num_groups >> 5;
 
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
-    float acc2 = 0.0f;
-    float acc3 = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
     for (uint g_iter = 0; g_iter < groups_per_lane; ++g_iter) {
         uint grp = g_iter * 32u + lane;
-        uint x_base = grp << 6; // * 64
-        float xv[64];
-        // Load 64 x floats once into registers for all 4 rows
-        device const float4* x4 = (device const float4*)(x + x_base);
-        for (uint j = 0; j < 16u; ++j) {
-            float4 v = x4[j];
-            xv[j * 4 + 0] = v.x;
-            xv[j * 4 + 1] = v.y;
-            xv[j * 4 + 2] = v.z;
-            xv[j * 4 + 3] = v.w;
-        }
-
-        uint u4_off = grp << 1; // 2 uint4s = 8 u32s = 64 nibbles per group
-
-        // Row 0
-        {
-            ulong r = row_base;
-            uint4 w0 = weights_u32x4[r * u4_per_row + u4_off + 0];
-            uint4 w1 = weights_u32x4[r * u4_per_row + u4_off + 1];
-            float s = float(scales[r * num_groups + grp]);
-            float b = float(biases[r * num_groups + grp]);
-            acc0 += dot_u32_q4_group8(w0, w1, s, b, xv);
-        }
-        if (row_base + 1u < params.out_rows) {
-            ulong r = row_base + 1u;
-            uint4 w0 = weights_u32x4[r * u4_per_row + u4_off + 0];
-            uint4 w1 = weights_u32x4[r * u4_per_row + u4_off + 1];
-            float s = float(scales[r * num_groups + grp]);
-            float b = float(biases[r * num_groups + grp]);
-            acc1 += dot_u32_q4_group8(w0, w1, s, b, xv);
-        }
-        if (row_base + 2u < params.out_rows) {
-            ulong r = row_base + 2u;
-            uint4 w0 = weights_u32x4[r * u4_per_row + u4_off + 0];
-            uint4 w1 = weights_u32x4[r * u4_per_row + u4_off + 1];
-            float s = float(scales[r * num_groups + grp]);
-            float b = float(biases[r * num_groups + grp]);
-            acc2 += dot_u32_q4_group8(w0, w1, s, b, xv);
-        }
-        if (row_base + 3u < params.out_rows) {
-            ulong r = row_base + 3u;
-            uint4 w0 = weights_u32x4[r * u4_per_row + u4_off + 0];
-            uint4 w1 = weights_u32x4[r * u4_per_row + u4_off + 1];
-            float s = float(scales[r * num_groups + grp]);
-            float b = float(biases[r * num_groups + grp]);
-            acc3 += dot_u32_q4_group8(w0, w1, s, b, xv);
-        }
+        device const float4* x4_grp = (device const float4*)(x + (grp << 6));
+        q4_group8_4rows(
+            weights_u32x4, scales, biases, x4_grp,
+            row_base, params.out_rows, u4_per_row, num_groups, grp,
+            acc0, acc1, acc2, acc3);
     }
 
     acc0 = simd_sum(acc0);
@@ -264,11 +519,11 @@ kernel void q3_qk_norm_rope_kv_append(
     head_tmp[tid] = val * inv_rms * float(norm_w[tid]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // NeoX half-split RoPE (traditional=False): pair (i, i + 64)
+    // NeoX half-split RoPE (traditional=False): pair (i, i + 64), fast exp2 instead of pow
     uint half_dim = 64u;
     uint i = tid & 63u;
-    float exponent = -2.0f * float(i) / 128.0f;
-    float inv_freq = pow(params.rope_theta, exponent);
+    float exponent = -2.0f * float(i) * (1.0f / 128.0f);
+    float inv_freq = exp2(exponent * log2(params.rope_theta));
     float angle = float(params.pos) * inv_freq;
     float c = cos(angle);
     float s = sin(angle);
@@ -329,16 +584,14 @@ kernel void q3_gqa_decode_attn(
 
     for (uint t = sid; t < params.seq_len; t += 8u) {
         ulong kv_idx = layer_kv_base + (ulong)t * tok_stride + head_kv_offset;
-        float4 k4 = float4(float(k_cache[kv_idx + 0]), float(k_cache[kv_idx + 1]),
-                           float(k_cache[kv_idx + 2]), float(k_cache[kv_idx + 3]));
+        float4 k4 = float4(*(device const bfloat4*)(k_cache + kv_idx));
         float score = simd_sum(dot(q4, k4));
 
         float m_new = max(m_local, score);
         float alpha = (m_local == -INFINITY) ? 0.0f : exp(m_local - m_new);
         float p = exp(score - m_new);
 
-        float4 v4 = float4(float(v_cache[kv_idx + 0]), float(v_cache[kv_idx + 1]),
-                           float(v_cache[kv_idx + 2]), float(v_cache[kv_idx + 3]));
+        float4 v4 = float4(*(device const bfloat4*)(v_cache + kv_idx));
 
         o_local = o_local * alpha + v4 * p;
         l_local = l_local * alpha + p;
@@ -379,116 +632,125 @@ kernel void q3_gqa_decode_attn(
 }
 
 // ----------------------------------------------------------------------------
-// 6. Fused 8-bit MLX Router GEMV + FP32 Softmax + Top-8 Selection + Renorm
-//    gate.weight: [128, 512] U32 (4x uint8 per u32, LSB-first), scales/biases [128, 32] BF16
-//    Dispatch: 1 threadgroup of 128 threads (1 thread per expert? No: 4 simdgroups = 128 threads,
-//    each simdgroup handles 32 experts sequentially with 1 lane = 1 group of 64 = 16 u32 words!).
+// 6a. Fused post_attention_layernorm + Parallel 8-bit MLX Router GEMV (32 TGs)
+//     TG 0 writes h_norm[2048] for moe_gate_up while all 32 TGs compute router_logits[128]!
+//     Eliminates 48 post_attention_layernorm dispatches + 48 barriers!
+//     Dispatch: grid = (32, 1, 1), threadsPerThreadgroup = 128 (4 simdgroups).
 // ----------------------------------------------------------------------------
-kernel void q3_moe_router_q8_topk8(
-    device const uint4* gate_w_u32x4 [[buffer(0)]], // [128, 128] uint4 (512 u32 / 4 = 128 uint4/row)
+kernel void q3_moe_router_q8_gemv(
+    device const uchar4* gate_w_u8x4 [[buffer(0)]], // [128, 512] uchar4 (2048 bytes/row!)
     device const bfloat* gate_scales [[buffer(1)]], // [128, 32]
     device const bfloat* gate_biases [[buffer(2)]], // [128, 32]
-    device const float* h_norm [[buffer(3)]],       // [2048]
-    device uint* topk_ids [[buffer(4)]],            // [8]
-    device float* topk_weights [[buffer(5)]],       // [8]
+    device const float* h [[buffer(3)]],            // [2048] (pre-norm residual!)
+    device const bfloat* norm_w [[buffer(4)]],      // [2048] post_attention_layernorm
+    device float* h_norm_out [[buffer(5)]],         // [2048] written by TG 0
+    device float* router_logits [[buffer(6)]],      // [128]
+    constant RmsNormParams& rms_p [[buffer(7)]],
+    uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
-    uint sid = tid >> 5;   // 0..3
-    uint lane = tid & 31u; // 0..31 -> group `lane` (64 weights = 16 u32s = 4 uint4s!)
+    threadgroup float tg_sums[4];
+    threadgroup half4 x_tg[512]; // 4 KiB SRAM!
+    float inv_rms = tg_compute_inv_rms_2048(h, rms_p.eps, tid, 128u, tg_sums);
 
-    // Cache this lane's 64 elements of h_norm in registers!
-    float xv[64];
-    device const float4* x4 = (device const float4*)(h_norm + (lane << 6));
-    for (uint j = 0; j < 16u; ++j) {
-        float4 v = x4[j];
-        xv[j * 4 + 0] = v.x;
-        xv[j * 4 + 1] = v.y;
-        xv[j * 4 + 2] = v.z;
-        xv[j * 4 + 3] = v.w;
-    }
-    float sx_total = 0.0f;
-    for (uint j = 0; j < 64u; ++j) sx_total += xv[j];
-
-    threadgroup float logits[128];
-
-    // Each of the 4 simdgroups evaluates 32 experts (4 * 32 = 128)
-    for (uint e_off = 0; e_off < 32u; ++e_off) {
-        uint e = sid * 32u + e_off;
-        ulong row_u4 = (ulong)e * 128ul + (ulong)(lane << 2); // 4 uint4s per group
-        float s = float(gate_scales[e * 32u + lane]);
-        float b = float(gate_biases[e * 32u + lane]);
-
-        float qx = 0.0f;
-        for (uint c = 0; c < 4u; ++c) {
-            uint4 w = gate_w_u32x4[row_u4 + c];
-            uint words[4] = { w.x, w.y, w.z, w.w };
-            uint base_c = c << 4; // * 16 floats per uint4
-            for (uint k = 0; k < 4u; ++k) {
-                uint p = words[k];
-                uint idx = base_c + (k << 2);
-                float4 q = float4(float((p >>  0) & 0xFFu), float((p >>  8) & 0xFFu),
-                                  float((p >> 16) & 0xFFu), float((p >> 24) & 0xFFu));
-                float4 xq = float4(xv[idx + 0], xv[idx + 1], xv[idx + 2], xv[idx + 3]);
-                qx += dot(q, xq);
-            }
-        }
-        float val = fma(s, qx, b * sx_total);
-        float sum = simd_sum(val);
-        if (lane == 0u) {
-            logits[e] = sum;
+    device const float4* h4_all = (device const float4*)h;
+    device const bfloat4* nw4_all = (device const bfloat4*)norm_w;
+    device float4* out4_all = (device float4*)h_norm_out;
+    for (uint i = tid; i < 512u; i += 128u) {
+        float4 normed = h4_all[i] * (float4(nw4_all[i]) * inv_rms);
+        x_tg[i] = half4(normed);
+        if (tgid == 0u) {
+            out4_all[i] = normed;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Single thread performs exact FP32 softmax + top-8 selection + renorm (128 items -> <1 us)
-    if (tid == 0u) {
-        float max_v = -INFINITY;
-        for (uint e = 0; e < Q3_NUM_EXPERTS; ++e) {
-            max_v = max(max_v, logits[e]);
-        }
-        float exp_sum = 0.0f;
-        for (uint e = 0; e < Q3_NUM_EXPERTS; ++e) {
-            float ex = exp(logits[e] - max_v);
-            logits[e] = ex;
-            exp_sum += ex;
-        }
-        float inv_sum = 1.0f / exp_sum;
-        for (uint e = 0; e < Q3_NUM_EXPERTS; ++e) {
-            logits[e] *= inv_sum;
-        }
+    uint sid = tid >> 5;   // 0..3
+    uint lane = tid & 31u; // 0..31 -> group `lane` (64 weights = 16 uchar4s)
+    uint e = tgid * 4u + sid;
+    if (e >= Q3_NUM_EXPERTS) return;
 
-        // Exact Top-8 selection (descending probability)
-        uint sel_id[8];
-        float sel_p[8];
-        float topk_sum = 0.0f;
-        for (uint k = 0; k < Q3_TOP_K; ++k) {
-            uint best_e = 0u;
-            float best_p = -1.0f;
-            for (uint e = 0; e < Q3_NUM_EXPERTS; ++e) {
-                if (logits[e] > best_p) {
-                    best_p = logits[e];
-                    best_e = e;
-                }
-            }
-            sel_id[k] = best_e;
-            sel_p[k] = best_p;
-            topk_sum += best_p;
-            logits[best_e] = -2.0f; // mask out
-        }
+    ulong row_base = (ulong)e * 512ul + (ulong)(lane << 4);
+    threadgroup const half4* x4 = x_tg + (lane << 4);
 
-        // norm_topk_prob = true
+    float qx = 0.0f;
+    float sum_x = 0.0f;
+    for (uint j = 0; j < 16u; ++j) {
+        float4 xv = float4(x4[j]);
+        sum_x += (xv.x + xv.y) + (xv.z + xv.w);
+        qx += dot(float4(gate_w_u8x4[row_base + j]), xv);
+    }
+
+    float s = float(gate_scales[e * 32u + lane]);
+    float b = float(gate_biases[e * 32u + lane]);
+    float sum = simd_sum(fma(s, qx, b * sum_x));
+    if (lane == 0u) {
+        router_logits[e] = sum;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 6b. Zero-Barrier Single-Simdgroup Softmax + Top-8 Selection + Renorm over 128 logits!
+//     32 lanes x float4 = 128 experts in registers! ZERO threadgroup memory, ZERO barriers!
+//     Dispatch: 1 threadgroup of 32 threads (1 simdgroup).
+// ----------------------------------------------------------------------------
+kernel void q3_moe_router_q8_topk8(
+    device const float4* router_logits4 [[buffer(0)]], // [32] float4 = 128 logits
+    device uint* topk_ids [[buffer(1)]],               // [8]
+    device float* topk_weights [[buffer(2)]],          // [8]
+    uint lane [[thread_index_in_threadgroup]])
+{
+    float4 v = router_logits4[lane];
+    float local_max = max(max(v.x, v.y), max(v.z, v.w));
+    float max_v = simd_max(local_max);
+
+    float4 ex = exp(v - max_v);
+    float sum_ex = simd_sum((ex.x + ex.y) + (ex.z + ex.w));
+    float4 p = ex * (1.0f / sum_ex);
+
+    uint base_id = lane << 2;
+    uint sel_id[8];
+    float sel_p[8];
+    float topk_sum = 0.0f;
+
+    for (uint k = 0; k < Q3_TOP_K; ++k) {
+        // Find max among this lane's 4 experts
+        float best_p = p.x;
+        uint best_off = 0u;
+        if (p.y > best_p) { best_p = p.y; best_off = 1u; }
+        if (p.z > best_p) { best_p = p.z; best_off = 2u; }
+        if (p.w > best_p) { best_p = p.w; best_off = 3u; }
+
+        float g_max = simd_max(best_p);
+        uint cand = (best_p == g_max) ? (base_id + best_off) : 1024u;
+        uint winner = simd_min(cand);
+
+        sel_id[k] = winner;
+        sel_p[k] = g_max;
+        topk_sum += g_max;
+
+        // Mask out winner in owning lane's register
+        if ((winner >> 2) == lane) {
+            uint woff = winner & 3u;
+            if (woff == 0u) p.x = -2.0f;
+            else if (woff == 1u) p.y = -2.0f;
+            else if (woff == 2u) p.z = -2.0f;
+            else p.w = -2.0f;
+        }
+    }
+
+    if (lane < Q3_TOP_K) {
         float inv_topk = 1.0f / topk_sum;
-        for (uint k = 0; k < Q3_TOP_K; ++k) {
-            topk_ids[k] = sel_id[k];
-            topk_weights[k] = sel_p[k] * inv_topk;
-        }
+        topk_ids[lane] = sel_id[lane];
+        topk_weights[lane] = sel_p[lane] * inv_topk;
     }
 }
 
 // ----------------------------------------------------------------------------
 // 7. Fused MoE SwitchGLU Gate + Up + SiLU (4-bit, hidden=2048 -> inter=768)
-//    Reads topk_ids[slot] on GPU!
-//    Dispatch: grid = (768 / 8 = 96, 8 experts, 1), threadsPerThreadgroup = 128 (4 simdgroups, 2 rows/sg).
+//    256 threads/TG (8 simdgroups x 1 row) sharing 4 KiB bfloat4 SRAM -> 96 x 8 = 768 TGs!
+//    Amortizes x_tg load 2x vs 128 threads/TG with minimal SRAM per thread!
+//    Dispatch: grid = (768 / 8 = 96, 8 experts, 1), threadsPerThreadgroup = 256.
 // ----------------------------------------------------------------------------
 kernel void q3_moe_gate_up_swiglu_q4(
     device const uint4* gate_w_u32x4 [[buffer(0)]],   // [128, 768, 64] uint4
@@ -503,63 +765,68 @@ kernel void q3_moe_gate_up_swiglu_q4(
     uint2 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
-    uint sid = tid >> 5;
+    threadgroup half4 x_tg[512]; // 4 KiB SRAM shared by 8 simdgroups (10-bit mantissa on RMS-normalized h_norm!)
+    device const float4* h4 = (device const float4*)h_norm;
+    for (uint i = tid; i < 512u; i += 256u) {
+        x_tg[i] = half4(h4[i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint sid = tid >> 5;   // 0..7
     uint lane = tid & 31u; // group = lane (0..31)
     uint slot = tgid.y;
-    uint row_base = (tgid.x * 4u + sid) * 2u;
-    if (row_base >= Q3_MOE_INTER) return;
+    uint row = tgid.x * 8u + sid;
+    if (row >= Q3_MOE_INTER) return;
 
     uint expert = topk_ids[slot];
-    ulong expert_row_offset = (ulong)expert * (ulong)Q3_MOE_INTER;
-
-    // Load lane's 64 floats of h_norm into registers once for both gate & up across 2 rows!
-    float xv[64];
-    device const float4* x4 = (device const float4*)(h_norm + (lane << 6));
-    for (uint j = 0; j < 16u; ++j) {
-        float4 v = x4[j];
-        xv[j * 4 + 0] = v.x;
-        xv[j * 4 + 1] = v.y;
-        xv[j * 4 + 2] = v.z;
-        xv[j * 4 + 3] = v.w;
-    }
-
+    ulong r = (ulong)expert * (ulong)Q3_MOE_INTER + (ulong)row;
     uint u4_off = lane << 1;
 
-    for (uint dr = 0; dr < 2u; ++dr) {
-        uint row = row_base + dr;
-        ulong r = expert_row_offset + (ulong)row;
-        ulong w_base = r * 64ul + (ulong)u4_off;
-        ulong sb_idx = r * 32ul + (ulong)lane;
+    threadgroup const half4* x4 = x_tg + (lane << 4);
 
-        float g_part = dot_u32_q4_group8(
-            gate_w_u32x4[w_base + 0], gate_w_u32x4[w_base + 1],
-            float(gate_scales[sb_idx]), float(gate_biases[sb_idx]), xv);
-        float u_part = dot_u32_q4_group8(
-            up_w_u32x4[w_base + 0], up_w_u32x4[w_base + 1],
-            float(up_scales[sb_idx]), float(up_biases[sb_idx]), xv);
+    uint4 ga = gate_w_u32x4[r * 64ul + u4_off];
+    uint4 ua = up_w_u32x4[r * 64ul + u4_off];
 
-        float g = simd_sum(g_part);
-        float u = simd_sum(u_part);
-        if (lane == 0u) {
-            float silu_g = g / (1.0f + exp(-g));
-            moe_act[slot * Q3_MOE_INTER + row] = silu_g * u;
-        }
+    float qg = 0.0f, qu = 0.0f;
+    float sum_x = 0.0f;
+
+    #define STEP_GU(gword, uword, j0, j1) do { \
+        float4 xa = float4(x4[(j0)]); float4 xb = float4(x4[(j1)]); \
+        sum_x += (xa.x + xa.y + xa.z + xa.w) + (xb.x + xb.y + xb.z + xb.w); \
+        qg += q4_word_dot((gword), xa, xb); \
+        qu += q4_word_dot((uword), xa, xb); \
+    } while (0)
+
+    STEP_GU(ga.x, ua.x,  0,  1);
+    STEP_GU(ga.y, ua.y,  2,  3);
+    STEP_GU(ga.z, ua.z,  4,  5);
+    STEP_GU(ga.w, ua.w,  6,  7);
+
+    uint4 gb = gate_w_u32x4[r * 64ul + u4_off + 1];
+    uint4 ub = up_w_u32x4[r * 64ul + u4_off + 1];
+
+    STEP_GU(gb.x, ub.x,  8,  9);
+    STEP_GU(gb.y, ub.y, 10, 11);
+    STEP_GU(gb.z, ub.z, 12, 13);
+    STEP_GU(gb.w, ub.w, 14, 15);
+    #undef STEP_GU
+
+    ulong sb = r * 32ul + lane;
+    float g = simd_sum(fma(float(gate_scales[sb]), qg, float(gate_biases[sb]) * sum_x));
+    float u = simd_sum(fma(float(up_scales[sb]), qu, float(up_biases[sb]) * sum_x));
+
+    if (lane == 0u) {
+        moe_act[slot * Q3_MOE_INTER + row] = (g / (1.0f + exp(-g))) * u;
     }
 }
 
 // ----------------------------------------------------------------------------
-// 8. Fused MoE Down Projection + Weighted Sum across Top-8 Experts + Residual Add
-//    down_proj: [128, 2048, 96] U32 = [128, 2048, 24] uint4, scales/biases [128, 2048, 12] BF16.
-//    in_cols = 768 = 12 groups of 64.
-//    1 simdgroup (32 lanes) computes 1 output row across all 8 experts:
-//      Only lanes 0..11 do group work? Better: lanes 0..23 each handle 1 uint4 (32 weights = half a group)!
-//      Wait: 24 lanes -> 75% SIMD util. Even cleaner: 1 simdgroup processes 4 rows or we split
-//      (8 experts * 12 groups = 96 groups) across 32 lanes -> EXACTLY 3 GROUPS PER LANE!!
-//    OH!! 8 experts * 12 groups = 96 groups = 32 lanes * 3 groups/lane -> 100% SIMD UTILIZATION!!
-//    Dispatch: grid = (2048 / 4 = 512), threadsPerThreadgroup = 128 (4 simdgroups, 1 row/sg).
+// 8. Coalesced MoE Down Projection + Weighted Sum across Top-8 Experts + Residual Add
+//    128 threads/TG (4 simdgroups x 1 row) -> 512 TGs, 3 coalesced 128B bursts per row!
+//    Dispatch: grid = (2048 / 4 = 512), threadsPerThreadgroup = 128.
 // ----------------------------------------------------------------------------
 kernel void q3_moe_down_weighted_add_q4(
-    device const uint4* down_w_u32x4 [[buffer(0)]],  // [128, 2048, 24] uint4
+    device const uint* down_w_u32 [[buffer(0)]],     // [128, 2048, 96] u32
     device const bfloat* down_scales [[buffer(1)]],  // [128, 2048, 12]
     device const bfloat* down_biases [[buffer(2)]],  // [128, 2048, 12]
     device const float* moe_act [[buffer(3)]],       // [8, 768]
@@ -574,36 +841,49 @@ kernel void q3_moe_down_weighted_add_q4(
     uint row = tgid * 4u + sid;
     if (row >= Q3_HIDDEN) return;
 
-    float acc = 0.0f;
-    // 96 total (slot, group) pairs = 3 iterations * 32 lanes -> 100% lane occupancy!
-    for (uint iter = 0; iter < 3u; ++iter) {
-        uint pair_idx = iter * 32u + lane; // 0..95
-        uint slot = pair_idx / 12u;        // 0..7
-        uint grp = pair_idx - slot * 12u;  // 0..11
+    uint grp0 = lane >> 3;
+    uint grp1 = (lane + 32u) >> 3;
+    uint grp2 = (lane + 64u) >> 3;
 
+    float acc = 0.0f;
+    for (uint slot = 0; slot < Q3_TOP_K; ++slot) {
         uint expert = topk_ids[slot];
         float w_expert = topk_weights[slot];
 
         ulong r = (ulong)expert * (ulong)Q3_HIDDEN + (ulong)row;
-        ulong w_base = r * 24ul + (ulong)(grp << 1);
-        ulong sb_idx = r * 12ul + (ulong)grp;
+        ulong w_base = r * 96ul + (ulong)lane;
+        ulong sb_base = r * 12ul;
 
-        uint4 w0 = down_w_u32x4[w_base + 0];
-        uint4 w1 = down_w_u32x4[w_base + 1];
-        float s = float(down_scales[sb_idx]);
-        float b = float(down_biases[sb_idx]);
+        uint p0 = down_w_u32[w_base + 0u];
+        uint p1 = down_w_u32[w_base + 32u];
+        uint p2 = down_w_u32[w_base + 64u];
 
-        float xv[64];
-        device const float4* x4 = (device const float4*)(moe_act + slot * Q3_MOE_INTER + (grp << 6));
-        for (uint j = 0; j < 16u; ++j) {
-            float4 v = x4[j];
-            xv[j * 4 + 0] = v.x;
-            xv[j * 4 + 1] = v.y;
-            xv[j * 4 + 2] = v.z;
-            xv[j * 4 + 3] = v.w;
+        device const float4* act4 = (device const float4*)(moe_act + slot * Q3_MOE_INTER);
+
+        float part = 0.0f;
+        {
+            uint x4_i = lane << 1;
+            float4 xa = act4[x4_i], xb = act4[x4_i + 1];
+            float sx = (xa.x+xa.y+xa.z+xa.w) + (xb.x+xb.y+xb.z+xb.w);
+            part = fma(float(down_scales[sb_base + grp0]), q4_word_dot(p0, xa, xb),
+                       fma(float(down_biases[sb_base + grp0]), sx, part));
+        }
+        {
+            uint x4_i = (lane + 32u) << 1;
+            float4 xa = act4[x4_i], xb = act4[x4_i + 1];
+            float sx = (xa.x+xa.y+xa.z+xa.w) + (xb.x+xb.y+xb.z+xb.w);
+            part = fma(float(down_scales[sb_base + grp1]), q4_word_dot(p1, xa, xb),
+                       fma(float(down_biases[sb_base + grp1]), sx, part));
+        }
+        {
+            uint x4_i = (lane + 64u) << 1;
+            float4 xa = act4[x4_i], xb = act4[x4_i + 1];
+            float sx = (xa.x+xa.y+xa.z+xa.w) + (xb.x+xb.y+xb.z+xb.w);
+            part = fma(float(down_scales[sb_base + grp2]), q4_word_dot(p2, xa, xb),
+                       fma(float(down_biases[sb_base + grp2]), sx, part));
         }
 
-        acc = fma(w_expert, dot_u32_q4_group8(w0, w1, s, b, xv), acc);
+        acc = fma(w_expert, part, acc);
     }
 
     float total = simd_sum(acc);

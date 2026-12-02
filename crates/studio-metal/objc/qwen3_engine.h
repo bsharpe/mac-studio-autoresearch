@@ -52,6 +52,22 @@ typedef struct {
     uint64_t counter_delta_ticks;
 } Q3StepOutput;
 
+typedef struct {
+    double total_gpu_ms;
+    double embed_ms;
+    double rms_norm_ms;
+    double qkv_proj_ms;
+    double qk_rope_kv_ms;
+    double gqa_attn_ms;
+    double o_proj_ms;
+    double router_q8_ms;
+    double moe_gate_up_ms;
+    double moe_down_ms;
+    double lm_head_ms;
+    double argmax_ms;
+    double accounted_ms;
+} Q3StageProfile;
+
 // Allocates a single unified Metal buffer (MTLResourceStorageModeShared) for all model weights.
 StudioWeightArena *studio_weight_arena_alloc(
     size_t total_bytes,
@@ -87,6 +103,15 @@ int studio_qwen3_forward_token(
     bool compute_logits,
     bool capture_trace,
     Q3StepOutput *out_step,
+    char *err_buf,
+    size_t err_buf_len);
+
+// Runs a single token forward pass with per-stage MTL4CounterHeap timestamp profiling.
+int studio_qwen3_profile_token(
+    StudioQwen3Engine *engine,
+    uint32_t token_id,
+    uint32_t pos,
+    Q3StageProfile *out_profile,
     char *err_buf,
     size_t err_buf_len);
 
