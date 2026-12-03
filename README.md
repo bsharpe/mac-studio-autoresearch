@@ -14,19 +14,34 @@ precision, or OpenAI API compatibility.
 
 ## Quickstart
 
-Requires a Mac Studio (`Mac16,9`, M4 Max 64 GiB) on macOS 27.2+ with Xcode Metal 4 CLI tools and Rust `1.100+`:
+Start by checking which model and runtime fit **your** Mac's unified memory and strict 16-bit BF16 KV budget (works on **any Apple Silicon Mac**, 16–512 GiB):
 
 ```bash
-# 1. Clone and symlink the model checkpoint (symlinks only; no downloads at startup)
+# 1. Clone and build
 git clone https://github.com/bsharpe/mac-studio-autoresearch.git
 cd mac-studio-autoresearch
+cargo build --release
+
+# 2. Auto-detect your Mac's RAM, Metal working set, and best-fitting model (default 128k BF16 KV)
+./target/release/studio recommend
+
+# Optional: plan for another Mac, context length, workload, or live Hugging Face search
+./target/release/studio recommend --ram-gb 16 --context 32k --task coding
+./target/release/studio recommend --ram-gb 128 --task coding
+./target/release/studio recommend --hf-search qwen3
+./target/release/studio recommend --json
+```
+
+`studio recommend` prints the exact launch command for your hardware—routing **Mac Studio (`Mac16,9`, M4 Max 64 GiB)** to the native Metal 4 `studio serve` engine and other Apple Silicon Macs to `mlx-lm`.
+
+### Serve with the native Metal 4 engine (`Mac16,9`, M4 Max 64 GiB)
+
+```bash
+# 3. Symlink the model checkpoint (symlinks only; no downloads at startup)
 checkpoint="$(hf download rao-studios/Qwen3-Coder-30B-A3B-Instruct-mlx-4bit --quiet)"
 mkdir -p models && ln -s "$checkpoint" models/qwen3-coder-30b-a3b-4bit
 
-# 2. Build Rust + Metal 4 bridge + offline .metallib shaders
-cargo build --release
-
-# 3. Start the OpenAI-compatible HTTP/SSE server (strict 128k BF16 KV, boots in ~2s)
+# 4. Start the OpenAI-compatible HTTP/SSE server (strict 128k BF16 KV, boots in ~2s)
 ./target/release/studio serve --port 8080
 ```
 
@@ -43,23 +58,6 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 
 # Run the full bounded verification suite (build, tests, Metal 4 probe, 44/44 parity, 200+ tok/s bench)
 ./scripts/run_test_cycle.sh
-```
-
-### Find the best model for your Mac (`studio recommend`)
-
-Works on **any Apple Silicon Mac** (16–512 GiB, no `Mac16,9` requirement). It auto-detects unified RAM, Metal `recommendedMaxWorkingSetSize`, and chip memory bandwidth, ranks curated MLX models using exact **strict 16-bit BF16 KV** memory math, clearly labels **`studio serve (Metal 4)`** (on `Mac16,9`) vs **`mlx-lm`**, and optionally searches Hugging Face `mlx-community` live:
-
-```bash
-# Auto-detect this Mac (default 128k strict BF16 KV)
-./target/release/studio recommend
-
-# Plan for another Mac size, context length, or workload (coding | general | all)
-./target/release/studio recommend --ram-gb 16 --context 32k --task coding
-./target/release/studio recommend --ram-gb 128 --task coding
-
-# Include live Hugging Face mlx-community LLM search or machine-readable JSON
-./target/release/studio recommend --hf-search qwen3
-./target/release/studio recommend --json
 ```
 
 ## Measured Performance (`studio serve` vs `mlx-lm` on M4 Max)
