@@ -63,6 +63,8 @@ int studio_metal4_device_info(
     const StudioMetal4Context *ctx,
     StudioDeviceInfo *out_info);
 
+int studio_metal_probe_host_device(StudioDeviceInfo *out_info);
+
 int studio_metal4_probe_vec_add(
     StudioMetal4Context *ctx,
     uint32_t count,

@@ -299,6 +299,29 @@ int studio_metal4_device_info(
     }
 }
 
+int studio_metal_probe_host_device(StudioDeviceInfo *out_info)
+{
+    if (!out_info) {
+        return -1;
+    }
+    @autoreleasepool {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (!device) {
+            return -1;
+        }
+        memset(out_info, 0, sizeof(*out_info));
+        snprintf(out_info->device_name, sizeof(out_info->device_name), "%s", [device.name UTF8String]);
+        NSString *arch = device.architecture ? device.architecture.name : @"unknown";
+        snprintf(out_info->architecture_name, sizeof(out_info->architecture_name), "%s", [arch UTF8String]);
+        out_info->recommended_max_working_set_bytes = device.recommendedMaxWorkingSetSize;
+        out_info->max_buffer_length_bytes = device.maxBufferLength;
+        out_info->current_allocated_bytes = device.currentAllocatedSize;
+        out_info->has_unified_memory = device.hasUnifiedMemory ? 1u : 0u;
+        out_info->supports_metal4 = [device respondsToSelector:@selector(newMTL4CommandQueue)] ? 1u : 0u;
+        return 0;
+    }
+}
+
 int studio_metal4_probe_vec_add(
     StudioMetal4Context *ctx,
     uint32_t count,

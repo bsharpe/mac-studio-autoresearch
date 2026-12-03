@@ -76,6 +76,8 @@ unsafe extern "C" {
         out_info: *mut RawDeviceInfo,
     ) -> c_int;
 
+    fn studio_metal_probe_host_device(out_info: *mut RawDeviceInfo) -> c_int;
+
     fn studio_metal4_probe_vec_add(
         ctx: *mut StudioMetal4Context,
         count: u32,
@@ -178,6 +180,38 @@ pub(crate) fn cstr_from_buf(buf: &[c_char]) -> String {
     unsafe { CStr::from_ptr(buf.as_ptr()) }
         .to_string_lossy()
         .into_owned()
+}
+
+/// Read-only probe of the host Mac's default Metal device without enforcing
+/// the `Mac16,9` inference hardware contract. Used by `studio recommend`.
+pub fn probe_host_device() -> Result<DeviceInfo, Metal4Error> {
+    let mut raw = RawDeviceInfo {
+        device_name: [0; 128],
+        architecture_name: [0; 64],
+        recommended_max_working_set_bytes: 0,
+        max_buffer_length_bytes: 0,
+        current_allocated_bytes: 0,
+        has_unified_memory: 0,
+        supports_metal4: 0,
+    };
+    let rc = unsafe { studio_metal_probe_host_device(&mut raw) };
+    if rc != 0 {
+        return Err(Metal4Error::Runtime(
+            "studio_metal_probe_host_device failed (no Metal device)".into(),
+        ));
+    }
+    Ok(DeviceInfo {
+        hw_model: read_sysctl("hw.model"),
+        device_name: cstr_from_buf(&raw.device_name),
+        architecture_name: cstr_from_buf(&raw.architecture_name),
+        recommended_max_working_set_bytes: raw.recommended_max_working_set_bytes,
+        recommended_max_working_set_gib: (raw.recommended_max_working_set_bytes as f64)
+            / (1024.0 * 1024.0 * 1024.0),
+        max_buffer_length_bytes: raw.max_buffer_length_bytes,
+        current_allocated_bytes: raw.current_allocated_bytes,
+        has_unified_memory: raw.has_unified_memory != 0,
+        supports_metal4: raw.supports_metal4 != 0,
+    })
 }
 
 impl Metal4Runtime {

@@ -1,5 +1,6 @@
 mod loader;
 mod parity;
+mod recommend;
 
 use anyhow::{Result, bail};
 use serde::Serialize;
@@ -78,8 +79,31 @@ fn main() -> Result<()> {
             let max_seq_len = parse_usize_flag(&args, "--max-seq-len").unwrap_or(MIN_CONTEXT_FLOOR) as u32;
             cmd_serve(&host, port, max_seq_len)
         }
+        "recommend" => {
+            let ram_gb_override = parse_f64_flag(&args, "--ram-gb");
+            let bw_gbps_override = parse_f64_flag(&args, "--bw-gbps");
+            let target_context = match parse_string_flag(&args, "--context") {
+                Some(raw) => recommend::parse_context_tokens(&raw)?,
+                None => MIN_CONTEXT_FLOOR,
+            };
+            let reserve_gib = parse_f64_flag(&args, "--reserve-gb").unwrap_or(4.0);
+            let task = match parse_string_flag(&args, "--task") {
+                Some(raw) => recommend::TaskFocus::parse(&raw)?,
+                None => recommend::TaskFocus::All,
+            };
+            let hf_search = parse_optional_string_flag(&args, "--hf-search");
+            recommend::run_recommend(recommend::RecommendOptions {
+                ram_gb_override,
+                bw_gbps_override,
+                target_context,
+                reserve_gib,
+                task,
+                hf_search,
+                json_mode,
+            })
+        }
         other => bail!(
-            "unknown subcommand '{other}'. Usage: studio [probe|inspect-model|parity|profile|bench|generate|serve] [--json]"
+            "unknown subcommand '{other}'. Usage: studio [probe|inspect-model|parity|profile|bench|generate|serve|recommend] [--json]"
         ),
     }
 }
@@ -110,6 +134,25 @@ fn parse_string_flag(args: &[String], flag: &str) -> Option<String> {
 
 fn parse_f32_flag(args: &[String], flag: &str) -> Option<f32> {
     parse_string_flag(args, flag).and_then(|v| v.parse().ok())
+}
+
+fn parse_f64_flag(args: &[String], flag: &str) -> Option<f64> {
+    parse_string_flag(args, flag).and_then(|v| v.parse().ok())
+}
+
+fn parse_optional_string_flag(args: &[String], flag: &str) -> Option<String> {
+    for i in 0..args.len() {
+        if args[i] == flag {
+            return match args.get(i + 1) {
+                Some(next) if !next.starts_with("--") => Some(next.clone()),
+                _ => Some(String::new()),
+            };
+        }
+        if let Some(rest) = args[i].strip_prefix(&format!("{flag}=")) {
+            return Some(rest.to_string());
+        }
+    }
+    None
 }
 
 fn cmd_probe(json_mode: bool) -> Result<()> {

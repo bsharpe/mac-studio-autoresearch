@@ -43,6 +43,9 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 
 # Run the full bounded verification suite (build, tests, Metal 4 probe, 44/44 parity, 200+ tok/s bench)
 ./scripts/run_test_cycle.sh
+
+# On any Apple Silicon Mac: find the best model that fits your memory + strict 16-bit BF16 KV budget
+./target/release/studio recommend [--ram-gb 64] [--context 128k] [--task coding] [--hf-search qwen3]
 ```
 
 ## Measured Performance (`studio serve` vs `mlx-lm` on M4 Max)
@@ -159,8 +162,8 @@ Workspace crates:
   `chat_template.jinja` renderer, streaming & non-streaming XML/JSON tool-call
   parser, token sampler + stop-sequence filter, O(1) prefix-cached paged KV
   manager, continuous-batching GPU scheduler, and `axum` OpenAI HTTP/SSE server.
-- `crates/studio-cli/` — `studio` binary (`serve`, `generate`, `bench`, `parity`,
-  `profile`, `probe`, `inspect-model`).
+- `crates/studio-cli/` — `studio` binary (`serve`, `generate`, `recommend`,
+  `bench`, `parity`, `profile`, `probe`, `inspect-model`).
 
 Hardware contract, precision invariants, and autoresearch rules are documented
 in [AGENTS.md](AGENTS.md). See [results/](results/) for recorded benchmark and
@@ -288,6 +291,7 @@ Supported HTTP endpoints:
 | --- | --- |
 | `./target/release/studio serve [--host 127.0.0.1] [--port 8080] [--max-seq-len 131072]` | Start the continuous-batching OpenAI HTTP/SSE server |
 | `./target/release/studio generate --prompt "..." [--max-tokens 256] [--temperature 0.0]` | Interactive single-stream CLI generation |
+| `./target/release/studio recommend [--ram-gb N] [--context 128k] [--task coding\|general\|all] [--hf-search [query]] [--json]` | Detect any Apple Silicon Mac's unified RAM & Metal working-set limit and recommend the best model with strict 16-bit BF16 KV math (labeling native `studio serve` vs `mlx-lm`) |
 | `./scripts/run_test_cycle.sh` | Bounded (`<= 300s`) build, unit test, Metal 4 probe, `44/44` parity, and `128k`-KV decode receipt harness (`results/latest.md` + `results/cycle-*.json`) |
 | `.venv/bin/python benchmarks/studio_serve_bench.py` | Full 6-part live `studio serve` benchmark & coding-agent verification suite (`results/serve-bench.{json,md}`) |
 | `./target/release/studio parity` / `parity --batch` | Verify `44/44` single-stream and `33/33` `C=3` paged-batch golden logit parity against MLX |
