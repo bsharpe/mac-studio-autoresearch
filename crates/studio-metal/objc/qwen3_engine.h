@@ -150,6 +150,30 @@ int studio_qwen3_decode_pipelined(
     char *err_buf,
     size_t err_buf_len);
 
+// Submits 1 paged greedy decode step asynchronously into double-buffered slot (0 or 1).
+// When use_gpu_prev_token is true, chains directly from the alternate slot's GPU argmax output
+// via a queue barrier (zero CPU-GPU bubble between tokens!).
+int studio_qwen3_submit_token_paged_async(
+    StudioQwen3Engine *engine,
+    uint32_t slot,
+    bool use_gpu_prev_token,
+    uint32_t cpu_token_id,
+    uint32_t pos,
+    const uint32_t *page_table,
+    uint32_t page_table_len,
+    uint64_t *out_event_val,
+    char *err_buf,
+    size_t err_buf_len);
+
+// Waits for a previously submitted async paged decode step on `slot` and returns its argmax token ID.
+int studio_qwen3_wait_token_paged(
+    StudioQwen3Engine *engine,
+    uint32_t slot,
+    uint64_t event_val,
+    uint32_t *out_token_id,
+    char *err_buf,
+    size_t err_buf_len);
+
 typedef struct {
     uint32_t batch_size;          // 1..Q3_MAX_BATCH_TOKENS
     uint32_t num_seqs;            // 1..Q3_MAX_BATCH_SEQS

@@ -201,6 +201,28 @@ unsafe extern "C" {
         err_buf_len: usize,
     ) -> c_int;
 
+    fn studio_qwen3_submit_token_paged_async(
+        engine: *mut StudioQwen3Engine,
+        slot: u32,
+        use_gpu_prev_token: bool,
+        cpu_token_id: u32,
+        pos: u32,
+        page_table: *const u32,
+        page_table_len: u32,
+        out_event_val: *mut u64,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> c_int;
+
+    fn studio_qwen3_wait_token_paged(
+        engine: *mut StudioQwen3Engine,
+        slot: u32,
+        event_val: u64,
+        out_token_id: *mut u32,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> c_int;
+
     fn studio_qwen3_forward_batch(
         engine: *mut StudioQwen3Engine,
         desc: *const Q3BatchDescRaw,
@@ -448,6 +470,55 @@ impl Qwen3Metal4Engine {
             return Err(Metal4Error::Runtime(cstr_from_buf(&err_buf)));
         }
         Ok((tokens, stats))
+    }
+
+    pub fn submit_token_paged_async(
+        &mut self,
+        slot: u32,
+        use_gpu_prev_token: bool,
+        cpu_token_id: u32,
+        pos: u32,
+        page_table: &[u32],
+    ) -> Result<u64, Metal4Error> {
+        let mut ev = 0u64;
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe {
+            studio_qwen3_submit_token_paged_async(
+                self.raw,
+                slot,
+                use_gpu_prev_token,
+                cpu_token_id,
+                pos,
+                page_table.as_ptr(),
+                page_table.len() as u32,
+                &mut ev,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(Metal4Error::Runtime(cstr_from_buf(&err_buf)));
+        }
+        Ok(ev)
+    }
+
+    pub fn wait_token_paged(&mut self, slot: u32, event_val: u64) -> Result<u32, Metal4Error> {
+        let mut tok = 0u32;
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe {
+            studio_qwen3_wait_token_paged(
+                self.raw,
+                slot,
+                event_val,
+                &mut tok,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(Metal4Error::Runtime(cstr_from_buf(&err_buf)));
+        }
+        Ok(tok)
     }
 
     pub fn logits(&self) -> &[f32] {
