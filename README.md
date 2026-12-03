@@ -14,50 +14,57 @@ precision, or OpenAI API compatibility.
 
 ## Quickstart
 
-Start by checking which model and runtime fit **your** Mac's unified memory and strict 16-bit BF16 KV budget (works on **any Apple Silicon Mac**, 16–512 GiB):
+Clone, build, and let `studio recommend` inspect **your** Mac's unified memory and Metal working set (works on any Apple Silicon Mac, 16–512 GiB):
 
 ```bash
-# 1. Clone and build
 git clone https://github.com/bsharpe/mac-studio-autoresearch.git
 cd mac-studio-autoresearch
 cargo build --release
-
-# 2. Auto-detect your Mac's RAM, Metal working set, and best-fitting model (default 128k BF16 KV)
 ./target/release/studio recommend
-
-# Optional: plan for another Mac, context length, workload, or live Hugging Face search
-./target/release/studio recommend --ram-gb 16 --context 32k --task coding
-./target/release/studio recommend --ram-gb 128 --task coding
-./target/release/studio recommend --hf-search qwen3
-./target/release/studio recommend --json
 ```
 
-`studio recommend` prints the exact launch command for your hardware—routing **Mac Studio (`Mac16,9`, M4 Max 64 GiB)** to the native Metal 4 `studio serve` engine and other Apple Silicon Macs to `mlx-lm`.
+Example output (on a 64 GiB M4 Max Mac Studio):
 
-### Serve with the native Metal 4 engine (`Mac16,9`, M4 Max 64 GiB)
+```text
+Mac Model Recommender (strict 16-bit unquantized BF16 KV math)
+================================================================
+  Host:       Mac16,9 | Apple M4 Max (Apple M4 Max)
+  Memory:     64.0 GiB unified | 51.84 GiB GPU working set | -4.0 GiB OS reserve => 47.84 GiB usable
+  Bandwidth:  ~546 GB/s est. | Target context: 128k tokens | Metal 4: yes
+
+Top Pick: Qwen3-Coder-30B-A3B-Instruct (4-bit MLX) [studio serve (Metal 4)]
+  Memory:     16.00 GiB weights + 12.00 GiB BF16 KV @ 128k + 0.13 GiB scratch = 28.13 GiB (19.71 GiB headroom)
+  Speed:      ~201.3 tok/s single-stream decode (measured) | Max BF16 context: 256k
+  HF Repo:    rao-studios/Qwen3-Coder-30B-A3B-Instruct-mlx-4bit
+  Run:        ./target/release/studio serve --port 8080 --max-seq-len 131072
+
+FIT    MODEL                          QUANT      WEIGHTS   KV@TGT   TOTAL MAX_CTX   EST_TPS  RUNTIME
+----------------------------------------------------------------------------------------------------------------
+FIT    Qwen3-Coder-30B-A3B-Instruct   4-bit MLX    16.0G    12.0G   28.1G    256k      201*  studio serve (Metal 4)
+FIT    Qwen3-Coder-30B-A3B-Instruct   8-bit MLX    32.5G    12.0G   45.0G    158k       ~72  mlx-lm
+FIT    Qwen3-14B                      4-bit MLX     8.4G    20.0G   28.7G    128k       ~41  mlx-lm
+SHORT  Qwen3-Next-80B-A3B-Instruct    4-bit MLX    45.0G     3.0G   48.8G     89k      ~123  mlx-lm
+SHORT  Qwen3-32B                      4-bit MLX    18.5G    32.0G   51.0G    115k       ~19  mlx-lm
+```
+
+*(Also supports `--ram-gb <N>`, `--context 32k|128k|256k`, `--task coding|general|all`, `--hf-search [query]`, and `--json`.)*
+
+Then serve the top pick:
 
 ```bash
-# 3. Symlink the model checkpoint (symlinks only; no downloads at startup)
-checkpoint="$(hf download rao-studios/Qwen3-Coder-30B-A3B-Instruct-mlx-4bit --quiet)"
-mkdir -p models && ln -s "$checkpoint" models/qwen3-coder-30b-a3b-4bit
-
-# 4. Start the OpenAI-compatible HTTP/SSE server (strict 128k BF16 KV, boots in ~2s)
+# On Mac16,9 (native Metal 4 engine): symlink the checkpoint once, then serve
+mkdir -p models && ln -s "$(hf download rao-studios/Qwen3-Coder-30B-A3B-Instruct-mlx-4bit --quiet)" models/qwen3-coder-30b-a3b-4bit
 ./target/release/studio serve --port 8080
+
+# On any other Apple Silicon Mac: run the exact `mlx_lm.server` command printed under `Run:`
 ```
 
-In another terminal:
+Test the live OpenAI endpoint from another terminal:
 
 ```bash
-# Query the OpenAI /v1/chat/completions endpoint
 curl -s http://127.0.0.1:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model":"qwen3-coder-30b-a3b-4bit","messages":[{"role":"user","content":"Write a Rust ring buffer."}],"temperature":0,"max_tokens":256}'
-
-# Or run a one-shot CLI generation directly (no server needed)
-./target/release/studio generate --prompt "Write a Rust fn fib(n: u64) -> u64" --max-tokens 128
-
-# Run the full bounded verification suite (build, tests, Metal 4 probe, 44/44 parity, 200+ tok/s bench)
-./scripts/run_test_cycle.sh
 ```
 
 ## Measured Performance (`studio serve` vs `mlx-lm` on M4 Max)
