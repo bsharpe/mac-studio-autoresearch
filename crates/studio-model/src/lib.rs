@@ -7,6 +7,7 @@ use std::time::Instant;
 use thiserror::Error;
 
 pub const QWEN3_CODER_30B_A3B_MODEL_LINK: &str = "models/qwen3-coder-30b-a3b-4bit";
+pub const QWEN3_DRAFT_0_6B_MODEL_LINK: &str = "models/qwen3-0.6b-4bit";
 pub const MIN_CONTEXT_FLOOR: usize = 131_072;
 pub const MAX_CONTEXT_SUPPORTED: usize = 262_144;
 pub const PEAK_UNIFIED_BW_GBPS: f64 = 546.0;
@@ -300,6 +301,206 @@ impl Qwen3MappedCheckpoint {
     }
 }
 
+fn default_tie_word_embeddings() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Qwen3DenseConfig {
+    pub architectures: Vec<String>,
+    pub model_type: String,
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub vocab_size: usize,
+    pub max_position_embeddings: usize,
+    pub rms_norm_eps: f64,
+    pub rope_theta: f64,
+    #[serde(default = "default_tie_word_embeddings")]
+    pub tie_word_embeddings: bool,
+    pub quantization: QuantizationConfig,
+}
+
+pub struct Qwen3DenseMappedCheckpoint {
+    pub symlink_path: PathBuf,
+    pub resolved_path: PathBuf,
+    pub config: Qwen3DenseConfig,
+    pub shards: Vec<MappedShard>,
+    pub mmap_load_ms: f64,
+}
+
+impl Qwen3DenseMappedCheckpoint {
+    /// Opens and validates the optional `./models/qwen3-0.6b-4bit` draft-model symlink relative to
+    /// `repo_root`. Returns `Ok(None)` with zero overhead when the optional symlink is absent;
+    /// fails loudly if present but invalid/broken/non-symlink or incompatible with `Qwen3-0.6B` 4-bit.
+    pub fn open_optional_draft_from_repo_root(repo_root: &Path) -> Result<Option<Self>, ModelError> {
+        let link_path = repo_root.join(QWEN3_DRAFT_0_6B_MODEL_LINK);
+        let meta = match fs::symlink_metadata(&link_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(ModelError::Io {
+                    path: link_path,
+                    source,
+                });
+            }
+        };
+        if !meta.file_type().is_symlink() {
+            return Err(ModelError::NotASymlink(link_path));
+        }
+        let resolved_path =
+            fs::canonicalize(&link_path).map_err(|_| ModelError::BrokenSymlink(link_path.clone()))?;
+        if !resolved_path.is_dir() {
+            return Err(ModelError::BrokenSymlink(link_path));
+        }
+
+        let t0 = Instant::now();
+        let cfg_path = link_path.join("config.json");
+        let cfg_raw = fs::read_to_string(&cfg_path).map_err(|source| ModelError::Io {
+            path: cfg_path.clone(),
+            source,
+        })?;
+        let config: Qwen3DenseConfig =
+            serde_json::from_str(&cfg_raw).map_err(|source| ModelError::Json {
+                path: cfg_path.clone(),
+                source,
+            })?;
+        validate_qwen3_draft_contract(&config)?;
+
+        // Support either sharded (`model.safetensors.index.json`) or single-file (`model.safetensors`).
+        let idx_path = link_path.join("model.safetensors.index.json");
+        let (shard_names, expected_tensors): (Vec<String>, Option<usize>) = if idx_path.exists() {
+            let idx_raw = fs::read_to_string(&idx_path).map_err(|source| ModelError::Io {
+                path: idx_path.clone(),
+                source,
+            })?;
+            let index: SafetensorsIndex =
+                serde_json::from_str(&idx_raw).map_err(|source| ModelError::Json {
+                    path: idx_path.clone(),
+                    source,
+                })?;
+            let mut names: Vec<String> = index.weight_map.values().cloned().collect();
+            names.sort();
+            names.dedup();
+            if names.is_empty() {
+                return Err(ModelError::ContractViolation(
+                    "draft model.safetensors.index.json lists zero shards".into(),
+                ));
+            }
+            (names, Some(index.weight_map.len()))
+        } else {
+            let single = link_path.join("model.safetensors");
+            if !single.exists() {
+                return Err(ModelError::ContractViolation(
+                    "draft checkpoint missing both model.safetensors.index.json and model.safetensors"
+                        .into(),
+                ));
+            }
+            (vec!["model.safetensors".to_string()], None)
+        };
+
+        let mut shards = Vec::with_capacity(shard_names.len());
+        let mut total_mapped_tensors = 0usize;
+        for name in shard_names {
+            let shard_path = link_path.join(&name);
+            let file = File::open(&shard_path).map_err(|source| ModelError::Io {
+                path: shard_path.clone(),
+                source,
+            })?;
+            let mmap = unsafe {
+                Mmap::map(&file).map_err(|source| ModelError::Io {
+                    path: shard_path.clone(),
+                    source,
+                })?
+            };
+            let (data_start, tensors) = parse_safetensors_header(&shard_path, &mmap)?;
+            total_mapped_tensors += tensors.len();
+            shards.push(MappedShard {
+                filename: name,
+                mmap,
+                data_start,
+                tensors,
+            });
+        }
+
+        if let Some(exp) = expected_tensors
+            && total_mapped_tensors != exp
+        {
+            return Err(ModelError::ContractViolation(format!(
+                "draft index lists {exp} tensors, but shards contain {total_mapped_tensors}"
+            )));
+        }
+
+        let has_tensor = |name: &str| shards.iter().any(|s| s.tensors.contains_key(name));
+        for required in [
+            "model.embed_tokens.weight",
+            "model.norm.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.q_norm.weight",
+            "model.layers.0.self_attn.k_norm.weight",
+            "model.layers.0.mlp.gate_proj.weight",
+            "model.layers.0.mlp.up_proj.weight",
+            "model.layers.0.mlp.down_proj.weight",
+        ] {
+            if !has_tensor(required) {
+                return Err(ModelError::ContractViolation(format!(
+                    "draft checkpoint missing required tensor '{required}'"
+                )));
+            }
+        }
+
+        Ok(Some(Self {
+            symlink_path: link_path,
+            resolved_path,
+            config,
+            shards,
+            mmap_load_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        }))
+    }
+}
+
+fn validate_qwen3_draft_contract(cfg: &Qwen3DenseConfig) -> Result<(), ModelError> {
+    if cfg.model_type != "qwen3" {
+        return Err(ModelError::ContractViolation(format!(
+            "draft model expected model_type 'qwen3', got '{}'",
+            cfg.model_type
+        )));
+    }
+    if cfg.quantization.bits != 4 || cfg.quantization.group_size != 64 {
+        return Err(ModelError::ContractViolation(format!(
+            "draft model expected MLX 4-bit group_size=64, got bits={} group_size={}",
+            cfg.quantization.bits, cfg.quantization.group_size
+        )));
+    }
+    if cfg.vocab_size != 151_936 {
+        return Err(ModelError::ContractViolation(format!(
+            "draft model vocab_size={} does not match target Qwen3 vocab_size=151936",
+            cfg.vocab_size
+        )));
+    }
+    if cfg.hidden_size != 1024
+        || cfg.intermediate_size != 3072
+        || cfg.num_hidden_layers != 28
+        || cfg.num_attention_heads != 16
+        || cfg.num_key_value_heads != 8
+        || cfg.head_dim != 128
+    {
+        return Err(ModelError::ContractViolation(format!(
+            "draft model expects Qwen3-0.6B dims (L=28,H=1024,I=3072,Q=16,KV=8,D=128), got L={},H={},I={},Q={},KV={},D={}",
+            cfg.num_hidden_layers,
+            cfg.hidden_size,
+            cfg.intermediate_size,
+            cfg.num_attention_heads,
+            cfg.num_key_value_heads,
+            cfg.head_dim
+        )));
+    }
+    Ok(())
+}
+
 fn validate_qwen3_contract(cfg: &Qwen3MoeConfig) -> Result<(), ModelError> {
     if cfg.model_type != "qwen3_moe" {
         return Err(ModelError::ContractViolation(format!(
@@ -409,5 +610,41 @@ mod tests {
         let bogus = Path::new("/tmp/nonexistent-studio-repo-root-xyz");
         let err = Qwen3MappedCheckpoint::open_from_repo_root(bogus).err().unwrap();
         assert!(matches!(err, ModelError::Missing(_)));
+    }
+
+    #[test]
+    fn optional_draft_returns_none_when_absent_and_validates_contract() {
+        let bogus = Path::new("/tmp/nonexistent-studio-repo-root-xyz");
+        let draft = Qwen3DenseMappedCheckpoint::open_optional_draft_from_repo_root(bogus)
+            .expect("missing optional draft should return Ok(None)");
+        assert!(draft.is_none());
+
+        let valid_cfg = Qwen3DenseConfig {
+            architectures: vec!["Qwen3ForCausalLM".into()],
+            model_type: "qwen3".into(),
+            hidden_size: 1024,
+            intermediate_size: 3072,
+            num_hidden_layers: 28,
+            num_attention_heads: 16,
+            num_key_value_heads: 8,
+            head_dim: 128,
+            vocab_size: 151_936,
+            max_position_embeddings: 40_960,
+            rms_norm_eps: 1e-6,
+            rope_theta: 1_000_000.0,
+            tie_word_embeddings: true,
+            quantization: QuantizationConfig {
+                group_size: 64,
+                bits: 4,
+            },
+        };
+        assert!(validate_qwen3_draft_contract(&valid_cfg).is_ok());
+
+        let mut bad_vocab = valid_cfg.clone();
+        bad_vocab.vocab_size = 32_000;
+        assert!(matches!(
+            validate_qwen3_draft_contract(&bad_vocab),
+            Err(ModelError::ContractViolation(_))
+        ));
     }
 }

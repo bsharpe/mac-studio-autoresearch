@@ -81,20 +81,22 @@ against the local `mlx-lm 0.32.2` / `mlx 0.32.5` baseline
 
 | Metric | `studio` (`Metal 4`) | `mlx-lm 0.32.2` | `studio` vs `mlx-lm` |
 | --- | ---: | ---: | --- |
-| **Cold Load (16 GiB + 12 GiB 128k KV)** | **1.415 s** (`1.682 s` HTTP ready) | 2.906 s | **2.05× / 1.73× faster** |
-| **Single-Stream Decode (engine, 256 tok)** | **201.4–212.4 tok/s** (`346–365 GB/s` effective GPU bandwidth) | 137.0 tok/s | **1.47–1.55× faster** |
-| **Single-Stream Decode (live SSE, 256 tok)** | **200.0–201.5 tok/s** (pipelined GPU-chained greedy) | 137.0 tok/s | **1.46–1.47× faster** |
-| **Short-Context TTFT (live SSE)** | **79.7 ms** | 247.6 ms | **3.11× lower latency** |
-| **32k Warm-Prefix TTFT (delta 29 tok)** | **151.6 ms** (`32,768` cached) | 288.7 ms | **1.90× lower latency** |
-| **32k Context Decode (128 tok, BF16 KV)** | **77.9–78.4 tok/s** | 59.2 tok/s | **1.32× faster** |
-| **Concurrent `C=4` (4k warm shared, 256×4)** | **222.1–223.4 tok/s** (`55.5–55.9`/stream, `99.6%` hit) | 183.2 tok/s (`45.8`/stream) | **1.21–1.22× faster** |
-| **Concurrent `C=4` (4k cold arrival, 256×4)** | **226.3–227.4 tok/s** (`7.75 s` wall, `12,288` cached) | 183.2 tok/s | **1.24× faster** |
-| **32k Context Cold Prefill** | **583.8 tok/s** (`56.1 s`, zero cached tokens) | **692.9 tok/s** (`47.3 s`) | 0.84× |
-| **Golden Logit Parity (`C=1` / `C=3` paged)** | **44/44** (`cos=0.9993`) / **33/33** (`cos=0.9991`) | Reference Oracle | **100% exact** |
+| **Cold Load (16 GiB + 12 GiB 128k KV)** | **0.974 s** (`1.078–1.278 s` HTTP ready) | 2.906 s | **2.98× / 2.27–2.70× faster** |
+| **Single-Stream Decode (engine, 256 tok)** | **207.5–212.4 tok/s** (`356–365 GB/s` effective GPU bandwidth) | 137.0 tok/s | **1.51–1.55× faster** |
+| **Single-Stream Decode (live SSE, greedy)** | **204.0 tok/s** (pipelined GPU-chained greedy) | 137.0 tok/s | **1.49× faster** |
+| **Single-Stream Decode (live SSE, sampled)** | **199.9 tok/s** (GPU-chained `temp=0.7, top_p=0.8, top_k=20, rep=1.05`) | 137.0 tok/s | **1.46× faster** |
+| **Single-Stream Code-Edit (live SSE, PLD)** | **418.5 tok/s** (lossless 6-gram speculation, 700 tok exact Rust edit) | 137.0 tok/s | **3.05× faster** |
+| **Short-Context TTFT (live SSE)** | **54.4–84.8 ms** | 247.6 ms | **2.92–4.55× lower latency** |
+| **32k Warm-Prefix TTFT (delta 29 tok)** | **128.4 ms** (`32,768` cached) | 288.7 ms | **2.25× lower latency** |
+| **32k Context Decode (128 tok, BF16 KV)** | **76.5–78.4 tok/s** | 59.2 tok/s | **1.29–1.32× faster** |
+| **Concurrent `C=4` (4k warm shared, 256×4)** | **229.5 tok/s** (`57.4`/stream, `99.6%` hit) | 183.2 tok/s (`45.8`/stream) | **1.25× faster** |
+| **Concurrent `C=4` (4k cold arrival, 256×4)** | **232.3 tok/s** (`7.26 s` wall, `12,288` cached) | 183.2 tok/s | **1.27× faster** |
+| **32k Context Cold Prefill** | **623.0 tok/s** (`52.6 s`, zero cached tokens) | **692.9 tok/s** (`47.3 s`) | 0.90× |
+| **Golden Logit Parity (`C=1` / `C=3` paged)** | **44/44** (`cos=0.9993`) / **33/33** (`cos=0.9993`) | Reference Oracle | **100% exact** |
 | **Coding Correctness (live exec unit tests)** | **PASS (6/6)** | PASS (6/6) | **100% pass** |
-| **Multi-Turn Coding-Agent SSE Tool Calling** | **PASS** (`delta.tool_calls`, Turn 2 `99.7 ms` warm TTFT) | — | **Verified E2E** |
+| **Multi-Turn Coding-Agent SSE Tool Calling** | **PASS** (`delta.tool_calls`, Turn 2 `95.5 ms` warm TTFT) | — | **Verified E2E** |
 
-Compared with commit `265fa21`, the Metal 4 prefill, MoE, router, batched-decode, and pipelined-SSE optimizations increased live **32k cold prefill by +85.6%** (`314.6 → 583.8 tok/s`, `104.1 s → 56.1 s`), cut **32k warm-prefix TTFT by 25.3%** (`202.8 → 151.6 ms`), increased **32k decode by +11.3%** (`70.0 → 77.9 tok/s`), raised **single-stream live SSE decode by +5.7–6.5%** (`189.2 → 200.0–201.5 tok/s`), and raised **concurrent `C=4` throughput by +16.3–17.0%** (`190.9 → 222.1–223.4 tok/s` warm; `194.0 → 226.3–227.4 tok/s` cold with `27.1%` lower wall time). Earlier attention A/B measurements are retained in [results/attention-ab.json](results/attention-ab.json).
+Compared with commit `265fa21`, the Metal 4 GPU weight-packing, prefill, MoE, router, batched-decode, GPU-chained sampling, prefix-tokenization, and lossless PLD speculative-decoding optimizations cut **128k cold load to `0.974 s`** (`2.98×` faster than `mlx-lm`), increased live **32k cold prefill by +98.0%** (`314.6 → 623.0 tok/s`, `104.1 s → 52.6 s`), cut **32k warm-prefix TTFT by 36.7%** (`202.8 → 128.4 ms`), raised **single-stream live SSE decode to `204.0 tok/s` greedy / `199.9 tok/s` sampled / `418.5 tok/s` (`3.05×` `mlx-lm`) on lossless Rust code edits**, and raised **concurrent `C=4` throughput by +20.2%** (`190.9 → 229.5 tok/s` warm; `194.0 → 232.3 tok/s` cold with `31.7%` lower wall time). Earlier attention A/B measurements are retained in [results/attention-ab.json](results/attention-ab.json).
 
 ## Systems & Architecture Decisions
 
@@ -103,11 +105,13 @@ Compared with commit `265fa21`, the Metal 4 prefill, MoE, router, batched-decode
   selectors, portability layers, or tuning config files; shader workgroup sizes,
   `simdgroup_matrix` tiles, and memory layouts are tuned directly for 40 M4 Max
   GPU cores and 546 GB/s unified memory.
-- **1.42-second engine boot / 1.68-second HTTP server ready (vs 2.91 s for `mlx-lm`)**:
-  Zero-copy `mmap` of MLX safetensors shards into Metal 4 shared buffers backed
-  by a single pre-committed `MTLResidencySet` attached to `MTL4CommandQueue`,
-  with all `.metal` shaders compiled offline at build time via `xcrun metal` →
-  `.metallib`.
+- **0.97-second engine boot / 1.08–1.28-second HTTP server ready (vs 2.91 s for `mlx-lm`)**:
+  Zero-copy `mmap` (`MAP_SHARED`) of MLX safetensors shards wrapped directly via
+  `newBufferWithBytesNoCopy`, followed by a single barrier-free Metal 4 GPU
+  packing command buffer (`~455 GB/s`, packing 16 GiB into a 256B-aligned
+  `WeightArena` asynchronously while 47 inference PSOs compile in parallel on
+  CPU), backed by one pre-committed `MTLResidencySet` attached to
+  `MTL4CommandQueue` and offline `.metal` → `.metallib` compilation.
 - **Native Metal 4 explicit execution**: Built directly on macOS 27.2.1 Metal 4
   (`MTL4CommandQueue`, `MTL4CommandAllocator` reset per step with zero heap
   churn, `MTL4CommandBuffer`, `MTL4ComputeCommandEncoder`, `MTL4ArgumentTable`
@@ -128,14 +132,15 @@ Compared with commit `265fa21`, the Metal 4 prefill, MoE, router, batched-decode
     2-Q-head/simdgroup Split-KV FlashDecoding (`num_splits <= 60`, exact
     `6.00` TGs/core on 40 M4 Max cores) for long context (`76.2–78.4 tok/s` @ 32k),
   - double-buffered Metal 4 command-buffer submission overlapping CPU/GPU work.
-- **Hardware `simdgroup_matrix` batched prefill (`B=1..512`) & concurrent `C=4..16` decode**:
-  - Q-in-register `BK=64` native `bfloat16` `simdgroup_matrix` prefill
-    FlashAttention (`16 KiB` shared `KVs[64][128]` SRAM for 2 TGs/core overlap,
-    128-bit `uint4` K/V staging, 4-way interleaved `O[i..i+3]` PV accumulation,
-    optional Split-KV yielding `151.6 ms` warm TTFT @ 32k and `583.8 tok/s` cold
-    32k prefill),
-  - zero-barrier `BK=32` native `bfloat16` `simdgroup_matrix` 4-stream batched
-    Split-KV FlashDecoding (`222.1–227.4 tok/s` @ `C=4` 4k shared prefix),
+- **Hardware `simdgroup_matrix` batched prefill (`B=1..1024`) & pipelined concurrent `C=4..16` decode**:
+  - Q-in-register bank-conflict-free `BK=48` (`12.75 KiB` `KVs[48][136]`,
+    `2` TGs/core overlap) native `bfloat16` `simdgroup_matrix` prefill
+    FlashAttention with GPU-inline RoPE, `128`-bit `uint4` K/V staging, 4-way
+    interleaved `O[i..i+3]` PV accumulation, and Split-KV (`128.4 ms` warm TTFT
+    @ 32k; `623.0 tok/s` cold 32k prefill at `B=1024`),
+  - zero-barrier `BK=64` native `bfloat16` `simdgroup_matrix` 4-stream batched
+    Split-KV FlashDecoding paired with double-buffered GPU-chained `C>=2`
+    pipelining (`229.5–232.3 tok/s` @ `C=4` 4k shared prefix),
   - zero-K-barrier Split-K=4 `BM=8, BN=8, BK=64` FP16 SGMM for small-batch
     `qkv_proj`/`o_proj` (`B <= 8`), fused 32-TG post-attention RMSNorm + 8-bit
     router (`B <= 8`), 16-row/TG `act4`-reused batched MoE down (`B < 16`),
@@ -143,6 +148,14 @@ Compared with commit `265fa21`, the Metal 4 prefill, MoE, router, batched-decode
     epilogue) grouped MoE for `B >= 128`, FP16 SGMM 8-bit router (`B >= 64`),
     and 256-thread SRAM atomic histogram routing plus fused single-TG
     top-k+bucketing (`B <= 16`).
+- **Lossless speculative decoding (6-gram PLD + optional dense `Qwen3-0.6B` Metal 4 draft model)**:
+  - Always-on O(1) direct-mapped 6-gram Prompt/Output Lookup Drafter (`PLD`,
+    adaptive `K = 15 → 31 → 63` verified in one Metal 4 pass) delivering
+    **`418.5 tok/s` (`3.05×` `mlx-lm`)** on real Rust code editing with zero
+    overhead on non-matching prose and 100% bit-exact greedy equivalence,
+  - Optional native Metal 4 dense `Qwen3-0.6B` draft engine (auto-enabled with
+    zero overhead when absent if symlinked at `./models/qwen3-0.6b-4bit`;
+    strict 16-bit BF16 KV cache, GPU-chained `K`-token draft generation).
 - **Strict 16-bit unquantized paged BF16 KV cache + O(1) prefix sharing**:
   `BLOCK_SIZE = 16` paged `bfloat16` KV pool (`8,192` blocks = `131,072` token
   minimum floor; `262,144` max) managed by `PrefixKvManager` with collision-free
@@ -150,16 +163,18 @@ Compared with commit `265fa21`, the Metal 4 prefill, MoE, router, batched-decode
   concurrent coding agents (`99.6%` cache hit on `C=4` 4k shared prefixes), and
   leaf-first LRU eviction. **KV cache is never silently quantized.**
 - **Continuous-batching scheduler & OpenAI SSE server (`crates/studio-serve`)**:
-  Dedicated GPU OS thread running 512-token pure-prefill chunks (dropping to
-  128-token chunks when interleaving with active decodes), dispatching greedy
+  Dedicated GPU OS thread running `1024`-token pure-prefill chunks (dropping to
+  `128`-token chunks when interleaving with active decodes), dispatching both
+  greedy **and** sampled (`temperature`/`top_p`/`top_k`/`repetition_penalty`)
   `C=1` streams onto a double-buffered GPU-chained pipelined decode loop
-  (`200.0–201.5 tok/s` live SSE, overlapping step `N+1` encoding with step `N`
-  execution) and `C>=2` onto `decode_batch_paged`, paired with an `axum` OpenAI
-  HTTP/SSE server
+  (`204.0 tok/s` greedy / `199.9 tok/s` sampled live SSE), `C>=2` streams onto
+  double-buffered pipelined batched decode, paired with an exact prefix
+  tokenization LRU cache (`-27 ms` on 32k warm turns), O(1) UTF-8 incremental
+  `StreamDecoder`, `axum` OpenAI HTTP/SSE server
   (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`), native
-  Qwen3-Coder `chat_template.jinja` renderer, UTF-8 incremental stream decoder,
-  streaming XML/JSON tool-call parser with JSON Schema parameter coercion, and
-  automatic client-disconnect cancellation.
+  Qwen3-Coder `chat_template.jinja` renderer, streaming XML/JSON tool-call
+  parser with JSON Schema parameter coercion, and automatic client-disconnect
+  cancellation.
 - **Symlink-only model contract**: Fixed relative symlinks (`./models/{name}`),
   no Hugging Face cache scanning, no startup downloads, and no `--model-dir` or
   environment overrides.
@@ -238,8 +253,8 @@ quantization and ample headroom for 256k context expansion:
 │  ├─ Paged Strict-16-Bit BF16 KV Pool (128k floor: 8,192 × 16) ... 12.00 GiB│
 │  │    └─ [48 layers, 4 KV heads, 8,192 blocks, 16 tok, 128 dim, K+V]       │
 │  │    └─ 96 KiB / token (24.00 GiB @ 256k max context: 16,384 blocks)      │
-│  ├─ Metal 4 Single-Stream + Batched Scratch & Page Tables ....... ~0.13 GiB│
-│  │    └─ B=512 prefill/MoE scratch, Split-KV buffers, C=16 logits/tables   │
+│  ├─ Metal 4 Single-Stream + Batched Scratch & Page Tables ....... ~0.14 GiB│
+│  │    └─ B=1024 prefill/MoE scratch, Split-KV buffers, C=16 logits/tables  │
 │  ├─ Remaining GPU Working-Set Headroom .......................... ~23.7 GiB│
 │  └─ macOS System & Page-Cache Headroom .......................... ~12.2 GiB│
 └────────────────────────────────────────────────────────────────────────────┘
@@ -251,7 +266,7 @@ quantization and ample headroom for 256k context expansion:
 | **Paged BF16 KV Pool (128k floor)** | `131,072` tokens (`8,192` × 16-tok blocks) | `12.00 GiB` (`96 KiB/tok`, strict BF16) | `qwen3_engine.m`, `kv_cache.rs` |
 | **Paged BF16 KV Pool (256k max)** | `262,144` tokens (`16,384` × 16-tok blocks) | `24.00 GiB` (`--max-seq-len 262144`) | `studio-model::MAX_CONTEXT_SUPPORTED` |
 | **O(1) Prefix Cache** | Full block pool (`PrefixKvManager`) | Zero-copy refcounted sharing + leaf-first LRU | `crates/studio-serve/src/kv_cache.rs` |
-| **Metal 4 Scratch & Residency** | 57 pre-resident `MTLAllocation`s | `~130 MiB` (`B<=512`, `C<=16`), zero per-step alloc | `qwen3_engine.m` |
+| **Metal 4 Scratch & Residency** | 67 pre-resident `MTLAllocation`s | `~144 MiB` (`B<=1024`, `C<=16`), zero per-step alloc | `qwen3_engine.m` |
 
 ## Models: symlinks only
 
@@ -267,6 +282,10 @@ For a fresh checkout and the current provider:
 checkpoint="$(hf download rao-studios/Qwen3-Coder-30B-A3B-Instruct-mlx-4bit --quiet)"
 mkdir -p models
 ln -s "$checkpoint" models/qwen3-coder-30b-a3b-4bit
+
+# Optional: enable universal draft-model speculative decoding
+# draft="$(hf download mlx-community/Qwen3-0.6B-4bit --quiet)"
+# ln -s "$draft" models/qwen3-0.6b-4bit
 ```
 
 If `hf` is not installed, use `uvx hf download` instead

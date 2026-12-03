@@ -10,11 +10,12 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
+use studio_metal::draft::QD_DEFAULT_MAX_SEQ_LEN;
 use studio_metal::{BandwidthProbe, Dequant4Probe, DeviceInfo, Metal4Runtime, VecAddProbe};
 use studio_model::{MAX_CONTEXT_SUPPORTED, MIN_CONTEXT_FLOOR, Qwen3MappedCheckpoint};
 use studio_serve::chat_template::{ChatMessage, MessageContent, render_qwen3_chat_template};
 use studio_serve::sampler::{SamplingParams, TokenSampler};
-use studio_serve::scheduler::spawn_scheduler;
+use studio_serve::scheduler::spawn_scheduler_with_draft;
 use studio_serve::server::{AppState, SERVED_MODEL_ID, serve_http};
 use studio_serve::tokenizer::Qwen3Tokenizer;
 
@@ -316,6 +317,7 @@ fn cmd_profile_batch() -> Result<()> {
     let pt: Vec<u32> = (0..(36_864 / 16) as u32).collect();
     let toks128: Vec<u32> = (100..228).collect();
     let toks512: Vec<u32> = (100..612).collect();
+    let toks1024: Vec<u32> = (100..1124).collect();
 
     // Warmup
     let _ = engine.prefill_chunk_paged(&toks128, 0, &pt, false)?;
@@ -326,6 +328,8 @@ fn cmd_profile_batch() -> Result<()> {
     let p_pre16k = engine.profile_batch_prefill(&toks128, 16384, &pt, false)?;
     // 2b. Profile B=512 prefill @ pos=16384 (mid-32k pure prefill chunk!)
     let p_pre512_16k = engine.profile_batch_prefill(&toks512, 16384, &pt, false)?;
+    // 2c. Profile B=1024 prefill @ pos=16384 (mid-32k 1024-token prefill chunk!)
+    let p_pre1024_16k = engine.profile_batch_prefill(&toks1024, 16384, &pt, false)?;
     // 3. Profile B=29 warm-prefix delta @ pos=32768
     let p_warm32k = engine.profile_batch_prefill(&toks128[..29], 32768, &pt, true)?;
     // 4. Profile C=4 batched decode @ pos=4096 (shared prefix!)
@@ -338,6 +342,7 @@ fn cmd_profile_batch() -> Result<()> {
         ("Prefill B=128 @ 4k", p_pre4k, 128.0),
         ("Prefill B=128 @ 16k", p_pre16k, 128.0),
         ("Prefill B=512 @ 16k", p_pre512_16k, 512.0),
+        ("Prefill B=1024 @ 16k", p_pre1024_16k, 1024.0),
         ("Warm Delta B=29 @ 32k", p_warm32k, 29.0),
         ("Decode C=4 @ 4k", p_c4, 4.0),
         ("Decode C=1 @ 32k", p_c1_32k, 1.0),
@@ -604,8 +609,24 @@ fn cmd_serve(host: &str, port: u16, max_seq_len: u32) -> Result<()> {
         let _ = engine.forward_token(100 + i, i, true, false)?;
     }
 
+    let draft_max_seq = QD_DEFAULT_MAX_SEQ_LEN.min(max_seq_len);
+    let draft_loaded = loader::load_optional_qwen3_draft_engine(Path::new(&cwd), draft_max_seq)?;
+    let (draft_engine, draft_status) = match draft_loaded {
+        Some((d_eng, load_ms)) => (
+            Some(d_eng),
+            format!(
+                "enabled (./models/qwen3-0.6b-4bit loaded in {:.0} ms, BF16 KV {draft_max_seq} ctx)",
+                load_ms
+            ),
+        ),
+        None => (
+            None,
+            "disabled (optional symlink ./models/qwen3-0.6b-4bit not present)".to_string(),
+        ),
+    };
+
     let num_blocks = engine.num_kv_blocks();
-    let scheduler = spawn_scheduler(engine, tokenizer.clone());
+    let scheduler = spawn_scheduler_with_draft(engine, draft_engine, tokenizer.clone());
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
 
     eprintln!(
@@ -616,6 +637,7 @@ fn cmd_serve(host: &str, port: u16, max_seq_len: u32) -> Result<()> {
     eprintln!(
         "[studio serve] Model: {SERVED_MODEL_ID} (snapshot {snapshot}) | KV: strict 16-bit bfloat16 ({num_blocks} x 16-tok blocks = {max_seq_len} ctx)"
     );
+    eprintln!("[studio serve] Speculative decoding: PLD 6-gram active | Draft model: {draft_status}");
     eprintln!(
         "[studio serve] Listening on http://{addr}  (GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions)"
     );

@@ -1,5 +1,6 @@
 use crate::kv_cache::{KV_BLOCK_SIZE, KvCacheStats, PrefixKvManager};
 use crate::sampler::{SamplingParams, TokenSampler};
+use crate::speculate::{DraftSpecController, PromptLookupDrafter, verify_greedy};
 use crate::tokenizer::Qwen3Tokenizer;
 use anyhow::{Result, anyhow};
 use serde::Serialize;
@@ -7,7 +8,10 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
-use studio_metal::qwen3::{Q3_MAX_BATCH_SEQS, Q3_MAX_BATCH_TOKENS, Qwen3Metal4Engine};
+use studio_metal::draft::{QD_MAX_DRAFT_K, Qwen3DraftEngine};
+use studio_metal::qwen3::{
+    Q3_MAX_BATCH_SEQS, Q3_MAX_BATCH_TOKENS, Q3_MAX_LOGIT_TOKENS, Q3SampleConfig, Qwen3Metal4Engine,
+};
 use tokio::sync::{mpsc, oneshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -49,6 +53,7 @@ pub struct SchedulerHealth {
     pub kv_free_blocks: usize,
     pub kv_cached_blocks: usize,
     pub kv_active_blocks: usize,
+    pub draft_speculation: bool,
 }
 
 pub struct InferenceRequest {
@@ -91,6 +96,7 @@ impl SchedulerHandle {
 }
 
 struct ActiveSequence {
+    seq_id: u64,
     tokens: Vec<u32>, // full history (prompt + generated so far) for block hashing & rep penalty
     prompt_len: usize,
     cached_tokens: usize,
@@ -103,6 +109,7 @@ struct ActiveSequence {
     registered_blocks: usize,
     last_block_hash: u128,
     sampler: TokenSampler,
+    pld: PromptLookupDrafter,
     tx: mpsc::UnboundedSender<TokenEvent>,
     prefill_start: Instant,
 }
@@ -132,11 +139,21 @@ pub fn spawn_scheduler(
     engine: Qwen3Metal4Engine,
     tokenizer: Arc<Qwen3Tokenizer>,
 ) -> SchedulerHandle {
+    spawn_scheduler_with_draft(engine, None, tokenizer)
+}
+
+/// Spawns the dedicated GPU scheduler thread owning `engine` and an optional dense `Qwen3-0.6B`
+/// Metal 4 speculative draft engine (`./models/qwen3-0.6b-4bit`).
+pub fn spawn_scheduler_with_draft(
+    engine: Qwen3Metal4Engine,
+    draft_engine: Option<Qwen3DraftEngine>,
+    tokenizer: Arc<Qwen3Tokenizer>,
+) -> SchedulerHandle {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     thread::Builder::new()
         .name("studio-gpu-scheduler".into())
         .spawn(move || {
-            run_scheduler_loop(engine, tokenizer, cmd_rx);
+            run_scheduler_loop(engine, draft_engine, tokenizer, cmd_rx);
         })
         .expect("failed to spawn studio-gpu-scheduler thread");
     SchedulerHandle { cmd_tx }
@@ -144,11 +161,15 @@ pub fn spawn_scheduler(
 
 fn run_scheduler_loop(
     mut engine: Qwen3Metal4Engine,
+    mut draft_engine: Option<Qwen3DraftEngine>,
     tokenizer: Arc<Qwen3Tokenizer>,
     mut cmd_rx: mpsc::UnboundedReceiver<EngineCommand>,
 ) {
     let total_blocks = engine.num_kv_blocks();
     let max_seq_len = engine.max_seq_len();
+    let has_draft = draft_engine.is_some();
+    let mut draft_ctrl = DraftSpecController::new();
+    let mut next_seq_id: u64 = 1;
     let mut kv_mgr = PrefixKvManager::new(total_blocks);
 
     let mut waiting: VecDeque<InferenceRequest> = VecDeque::new();
@@ -167,6 +188,7 @@ fn run_scheduler_loop(
                         0,
                         0,
                         0,
+                        has_draft,
                     ));
                 }
                 Some(EngineCommand::Shutdown) | None => break,
@@ -184,6 +206,7 @@ fn run_scheduler_loop(
                         usize::from(active_prefill.is_some()),
                         active_decodes.len(),
                         waiting.len(),
+                        has_draft,
                     ));
                 }
                 EngineCommand::Shutdown => {
@@ -232,7 +255,10 @@ fn run_scheduler_loop(
                         let registered_blocks = page_table.len();
                         page_table.extend_from_slice(&new_blocks);
                         let prompt_len = req.prompt_tokens.len();
+                        let seq_id = next_seq_id;
+                        next_seq_id = next_seq_id.wrapping_add(1).max(1);
                         active_prefill = Some(ActiveSequence {
+                            seq_id,
                             tokens: req.prompt_tokens,
                             prompt_len,
                             cached_tokens,
@@ -245,6 +271,7 @@ fn run_scheduler_loop(
                             registered_blocks,
                             last_block_hash: last_hash,
                             sampler: TokenSampler::new(req.sampling),
+                            pld: PromptLookupDrafter::new(prompt_len),
                             tx: req.tx,
                             prefill_start: Instant::now(),
                         });
@@ -344,7 +371,14 @@ fn run_scheduler_loop(
                                     });
                                     kv_mgr.release_blocks(&seq.page_table);
                                 } else {
+                                    let fast_warm_burst = seq.cached_tokens > 0
+                                        && seq.prompt_len.saturating_sub(seq.cached_tokens) <= 64
+                                        && !waiting.is_empty()
+                                        && active_decodes.len() + 1 < Q3_MAX_BATCH_SEQS;
                                     active_decodes.push(seq);
+                                    if fast_warm_burst {
+                                        continue;
+                                    }
                                 }
                             }
                         } else {
@@ -385,16 +419,273 @@ fn run_scheduler_loop(
 
             if active_decodes.len() == 1 {
                 let mut seq = active_decodes.pop().unwrap();
+
+                // 5a. Lossless Prompt/Output N-Gram Speculative Decoding (PLD) fast loop for greedy C=1:
+                //     When a high-confidence 5-gram or 4-gram suffix matches earlier prompt/output
+                //     tokens (code edits, diffs, refactoring, tool args), draft 3..15 tokens and
+                //     verify in ONE Metal 4 forward pass with 100% bit-exact greedy equivalence!
+                //     On non-matching prompts, `draft` returns immediately (~5 ns) -> zero overhead.
+                let mut seq_finished = false;
+                let mut pld_shutdown = false;
                 if seq.sampler.is_greedy() && active_prefill.is_none() && waiting.is_empty() {
-                    // Double-buffered GPU-chained pipelined C=1 greedy decode (encodes step N+1 while N runs!).
+                    let mut pld_draft = Vec::with_capacity(Q3_MAX_LOGIT_TOKENS);
+                    let mut verify_toks = Vec::with_capacity(Q3_MAX_LOGIT_TOKENS);
+                    while waiting.is_empty() && !pld_shutdown && !seq.tx.is_closed() {
+                        let rem_gen = seq.max_tokens.saturating_sub(seq.generated_count);
+                        let rem_ctx =
+                            (max_seq_len as usize).saturating_sub((seq.next_pos as usize) + 1);
+                        let max_k = rem_gen
+                            .saturating_sub(1)
+                            .min(rem_ctx.saturating_sub(1))
+                            .min(Q3_MAX_LOGIT_TOKENS - 1);
+                        seq.pld.draft(&seq.tokens, max_k, &mut pld_draft);
+                        if pld_draft.is_empty() {
+                            break;
+                        }
+                        let k = pld_draft.len();
+                        let needed_blocks = ((seq.next_pos as usize + k) / KV_BLOCK_SIZE) + 1;
+                        if needed_blocks > seq.page_table.len() {
+                            match kv_mgr.allocate_blocks(needed_blocks - seq.page_table.len()) {
+                                Ok(blks) => seq.page_table.extend_from_slice(&blks),
+                                Err(_) => break,
+                            }
+                        }
+
+                        verify_toks.clear();
+                        verify_toks.push(seq.next_input_token);
+                        verify_toks.extend_from_slice(&pld_draft);
+                        let base_pos = seq.next_pos;
+
+                        match engine.verify_tokens_paged(&verify_toks, base_pos, &seq.page_table) {
+                            Ok(out) => {
+                                let (accepted, committed) =
+                                    verify_greedy(&pld_draft, &out.next_token_ids[..=k]);
+                                seq.pld.record_outcome(k, accepted);
+
+                                let mut still_alive = true;
+                                let mut valid_kv_written = (base_pos as usize) + 1;
+                                for (i, &tok) in committed.iter().enumerate() {
+                                    valid_kv_written = (base_pos as usize) + i + 1;
+                                    still_alive = advance_sequence_no_release(
+                                        &mut seq,
+                                        tok,
+                                        &tokenizer,
+                                        max_seq_len,
+                                    );
+                                    if !still_alive {
+                                        break;
+                                    }
+                                }
+                                seq.register_completed_blocks(&mut kv_mgr, valid_kv_written);
+
+                                if !still_alive {
+                                    kv_mgr.release_blocks(&seq.page_table);
+                                    seq_finished = true;
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = seq.tx.send(TokenEvent::Error(format!(
+                                    "speculative verify error: {e}"
+                                )));
+                                kv_mgr.release_blocks(&seq.page_table);
+                                seq_finished = true;
+                                break;
+                            }
+                        }
+
+                        while let Ok(cmd) = cmd_rx.try_recv() {
+                            match cmd {
+                                EngineCommand::Submit(req) => waiting.push_back(req),
+                                EngineCommand::Health(reply) => {
+                                    let _ = reply.send(build_health(
+                                        max_seq_len,
+                                        kv_mgr.stats(),
+                                        0,
+                                        1,
+                                        waiting.len(),
+                                        has_draft,
+                                    ));
+                                }
+                                EngineCommand::Shutdown => {
+                                    pld_shutdown = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                // 5a2. Optional dense Qwen3-0.6B draft-model speculative decoding for greedy C=1
+                //      when `./models/qwen3-0.6b-4bit` is loaded and PLD did not match.
+                if !seq_finished
+                    && !pld_shutdown
+                    && seq.sampler.is_greedy()
+                    && active_prefill.is_none()
+                    && waiting.is_empty()
+                    && !seq.tx.is_closed()
+                    && let Some(ref mut draft) = draft_engine
+                {
+                    let draft_cap = draft.max_seq_len() as usize;
+                    let mut draft_toks = Vec::with_capacity(QD_MAX_DRAFT_K);
+                    let mut verify_toks = Vec::with_capacity(QD_MAX_DRAFT_K + 1);
+                    while waiting.is_empty() && !pld_shutdown && !seq.tx.is_closed() {
+                        if seq.pld.has_match(&seq.tokens) {
+                            break;
+                        }
+                        let rem_gen = seq.max_tokens.saturating_sub(seq.generated_count);
+                        let rem_ctx = draft_cap
+                            .min(max_seq_len as usize)
+                            .saturating_sub((seq.next_pos as usize) + 1);
+                        let max_k = rem_gen
+                            .saturating_sub(1)
+                            .min(rem_ctx.saturating_sub(1))
+                            .min(QD_MAX_DRAFT_K);
+                        let k = draft_ctrl.proposed_k(max_k);
+                        if k == 0 {
+                            break;
+                        }
+                        let sync_range = draft_ctrl.prepare_sync(seq.seq_id, seq.next_pos as usize);
+                        if !sync_range.is_empty() {
+                            let start_u32 = sync_range.start as u32;
+                            if draft.prefill_tokens(&seq.tokens[sync_range], start_u32).is_err() {
+                                break;
+                            }
+                        }
+                        if draft
+                            .draft_k(seq.next_input_token, seq.next_pos, k, &mut draft_toks)
+                            .is_err()
+                            || draft_toks.is_empty()
+                        {
+                            break;
+                        }
+                        let actual_k = draft_toks.len();
+                        let needed_blocks = ((seq.next_pos as usize + actual_k) / KV_BLOCK_SIZE) + 1;
+                        if needed_blocks > seq.page_table.len() {
+                            match kv_mgr.allocate_blocks(needed_blocks - seq.page_table.len()) {
+                                Ok(blks) => seq.page_table.extend_from_slice(&blks),
+                                Err(_) => break,
+                            }
+                        }
+                        verify_toks.clear();
+                        verify_toks.push(seq.next_input_token);
+                        verify_toks.extend_from_slice(&draft_toks);
+                        let base_pos = seq.next_pos;
+                        match engine.verify_tokens_paged(&verify_toks, base_pos, &seq.page_table) {
+                            Ok(out) => {
+                                let (accepted, committed) =
+                                    verify_greedy(&draft_toks, &out.next_token_ids[..=actual_k]);
+                                draft_ctrl.record_outcome(base_pos as usize, actual_k, accepted);
+                                let mut still_alive = true;
+                                let mut valid_kv_written = (base_pos as usize) + 1;
+                                for (i, &tok) in committed.iter().enumerate() {
+                                    valid_kv_written = (base_pos as usize) + i + 1;
+                                    still_alive = advance_sequence_no_release(
+                                        &mut seq,
+                                        tok,
+                                        &tokenizer,
+                                        max_seq_len,
+                                    );
+                                    if !still_alive {
+                                        break;
+                                    }
+                                }
+                                seq.register_completed_blocks(&mut kv_mgr, valid_kv_written);
+                                if !still_alive {
+                                    kv_mgr.release_blocks(&seq.page_table);
+                                    seq_finished = true;
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = seq.tx.send(TokenEvent::Error(format!(
+                                    "draft speculative verify error: {e}"
+                                )));
+                                kv_mgr.release_blocks(&seq.page_table);
+                                seq_finished = true;
+                                break;
+                            }
+                        }
+                        while let Ok(cmd) = cmd_rx.try_recv() {
+                            match cmd {
+                                EngineCommand::Submit(req) => waiting.push_back(req),
+                                EngineCommand::Health(reply) => {
+                                    let _ = reply.send(build_health(
+                                        max_seq_len,
+                                        kv_mgr.stats(),
+                                        0,
+                                        1,
+                                        waiting.len(),
+                                        has_draft,
+                                    ));
+                                }
+                                EngineCommand::Shutdown => {
+                                    pld_shutdown = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if seq_finished {
+                    if pld_shutdown {
+                        return;
+                    }
+                    continue;
+                }
+                if pld_shutdown {
+                    kv_mgr.release_blocks(&seq.page_table);
+                    return;
+                }
+                if seq.tx.is_closed() {
+                    kv_mgr.release_blocks(&seq.page_table);
+                    continue;
+                }
+                // Ensure next_pos block is allocated before pipelined/sync decode
+                let needed_blk_idx = (seq.next_pos as usize) / KV_BLOCK_SIZE;
+                if needed_blk_idx >= seq.page_table.len() {
+                    match kv_mgr.allocate_blocks(1) {
+                        Ok(blks) => seq.page_table.extend_from_slice(&blks),
+                        Err(e) => {
+                            let _ = seq.tx.send(TokenEvent::Error(e.to_string()));
+                            kv_mgr.release_blocks(&seq.page_table);
+                            continue;
+                        }
+                    }
+                }
+
+                if seq.sampler.supports_gpu_sampling()
+                    && active_prefill.is_none()
+                    && waiting.is_empty()
+                {
+                    // Double-buffered GPU-chained pipelined C=1 decode (greedy AND GPU-sampled:
+                    // encodes step N+1 while step N executes on GPU with zero CPU-GPU bubble!).
+                    let use_gpu_sample = !seq.sampler.is_greedy();
+                    let make_sample_cfg = |sampler: &mut TokenSampler| -> Option<Q3SampleConfig> {
+                        if !use_gpu_sample {
+                            return None;
+                        }
+                        let p = sampler.params().clone();
+                        Some(Q3SampleConfig {
+                            temperature: p.temperature,
+                            top_p: p.top_p,
+                            top_k: p.top_k as u32,
+                            rep_penalty: p.repetition_penalty,
+                            rng_seed: sampler.next_gpu_seed(),
+                            use_sampling: 1,
+                        })
+                    };
+                    if use_gpu_sample {
+                        let recent_start = seq.tokens.len().saturating_sub(64);
+                        let _ = engine.set_recent_tokens(&seq.tokens[recent_start..]);
+                    }
                     let mut cur_slot: u32 = 0;
                     let mut cur_pos: u32 = seq.next_pos;
-                    match engine.submit_token_paged_async(
+                    let cfg0 = make_sample_cfg(&mut seq.sampler);
+                    match engine.submit_token_paged_sampled_async(
                         cur_slot,
                         false,
                         seq.next_input_token,
                         cur_pos,
                         &seq.page_table,
+                        cfg0.as_ref(),
                     ) {
                         Ok(mut cur_ev) => {
                             let mut shutdown_requested = false;
@@ -410,6 +701,7 @@ fn run_scheduler_loop(
                                                 0,
                                                 1,
                                                 waiting.len(),
+                                                has_draft,
                                             ));
                                         }
                                         EngineCommand::Shutdown => {
@@ -441,12 +733,14 @@ fn run_scheduler_loop(
                                     };
                                     if blk_ok {
                                         let next_slot = cur_slot ^ 1;
-                                        if let Ok(ev_next) = engine.submit_token_paged_async(
+                                        let cfg_next = make_sample_cfg(&mut seq.sampler);
+                                        if let Ok(ev_next) = engine.submit_token_paged_sampled_async(
                                             next_slot,
                                             true,
                                             0,
                                             next_pos,
                                             &seq.page_table,
+                                            cfg_next.as_ref(),
                                         ) {
                                             speculated = Some((next_slot, ev_next, next_pos));
                                         }
@@ -480,6 +774,42 @@ fn run_scheduler_loop(
                                         }
 
                                         if let Some((s_slot, s_ev, s_pos)) = speculated {
+                                            // If greedy N-gram PLD just found a suffix match, finish the
+                                            // already-in-flight speculated step (zero wasted work!) and
+                                            // transition cleanly into the multi-token PLD verify loop.
+                                            if !use_gpu_sample
+                                                && waiting.is_empty()
+                                                && !shutdown_requested
+                                                && seq.generated_count + 3 < seq.max_tokens
+                                                && seq.pld.has_match(&seq.tokens)
+                                            {
+                                                match engine.wait_token_paged(s_slot, s_ev) {
+                                                    Ok(tok2) => {
+                                                        let written2 = (s_pos as usize) + 1;
+                                                        seq.register_completed_blocks(
+                                                            &mut kv_mgr,
+                                                            written2,
+                                                        );
+                                                        if !advance_sequence_no_release(
+                                                            &mut seq,
+                                                            tok2,
+                                                            &tokenizer,
+                                                            max_seq_len,
+                                                        ) {
+                                                            kv_mgr.release_blocks(&seq.page_table);
+                                                        } else {
+                                                            active_decodes.push(seq);
+                                                        }
+                                                    }
+                                                    Err(e) => {
+                                                        let _ = seq.tx.send(TokenEvent::Error(
+                                                            format!("decode error: {e}"),
+                                                        ));
+                                                        kv_mgr.release_blocks(&seq.page_table);
+                                                    }
+                                                }
+                                                break;
+                                            }
                                             cur_slot = s_slot;
                                             cur_ev = s_ev;
                                             cur_pos = s_pos;
@@ -558,43 +888,214 @@ fn run_scheduler_loop(
                 }
             } else if active_decodes.len() >= 2 {
                 // Concurrent batched multi-sequence Metal 4 decode (C = 2..16)!
-                let tok_ids: Vec<u32> = active_decodes.iter().map(|s| s.next_input_token).collect();
-                let positions: Vec<u32> = active_decodes.iter().map(|s| s.next_pos).collect();
-                let pt_refs: Vec<&[u32]> =
-                    active_decodes.iter().map(|s| s.page_table.as_slice()).collect();
+                let all_greedy = active_decodes.iter().all(|s| s.sampler.is_greedy());
+                if all_greedy && active_prefill.is_none() && waiting.is_empty() {
+                    // Double-buffered GPU-chained pipelined batched greedy decode:
+                    // encodes & commits step N+1 while GPU executes step N (zero CPU-GPU bubble!).
+                    let c = active_decodes.len();
+                    let mut cur_slot: u32 = 0;
+                    let mut cur_positions: Vec<u32> =
+                        active_decodes.iter().map(|s| s.next_pos).collect();
+                    let init_toks: Vec<u32> =
+                        active_decodes.iter().map(|s| s.next_input_token).collect();
+                    let init_pts: Vec<&[u32]> =
+                        active_decodes.iter().map(|s| s.page_table.as_slice()).collect();
 
-                match engine.decode_batch_paged(&tok_ids, &positions, &pt_refs) {
-                    Ok(out) => {
-                        let mut next_active = Vec::with_capacity(active_decodes.len());
-                        for (idx, mut seq) in active_decodes.drain(..).enumerate() {
-                            let next_tok = if seq.sampler.is_greedy() {
-                                out.next_token_ids[idx]
-                            } else {
-                                let recent_start = seq.tokens.len().saturating_sub(64);
-                                seq.sampler
-                                    .sample(engine.batch_logits(idx), &seq.tokens[recent_start..])
-                            };
-                            let written_count = (seq.next_pos as usize) + 1;
-                            seq.register_completed_blocks(&mut kv_mgr, written_count);
+                    match engine.submit_decode_batch_async(
+                        cur_slot,
+                        false,
+                        &init_toks,
+                        &cur_positions,
+                        &init_pts,
+                    ) {
+                        Ok(mut cur_ev) => {
+                            let mut shutdown_requested = false;
+                            loop {
+                                while let Ok(cmd) = cmd_rx.try_recv() {
+                                    match cmd {
+                                        EngineCommand::Submit(req) => waiting.push_back(req),
+                                        EngineCommand::Health(reply) => {
+                                            let _ = reply.send(build_health(
+                                                max_seq_len,
+                                                kv_mgr.stats(),
+                                                0,
+                                                active_decodes.len(),
+                                                waiting.len(),
+                                                has_draft,
+                                            ));
+                                        }
+                                        EngineCommand::Shutdown => {
+                                            shutdown_requested = true;
+                                        }
+                                    }
+                                }
 
-                            if finish_or_advance(
-                                &mut seq,
-                                next_tok,
-                                &tokenizer,
-                                max_seq_len,
-                                &mut kv_mgr,
-                            ) {
-                                next_active.push(seq);
+                                // Speculatively submit step N+1 on alternate slot while GPU runs step N.
+                                let mut speculated: Option<(u32, u64, Vec<u32>)> = None;
+                                let can_spec = waiting.is_empty()
+                                    && !shutdown_requested
+                                    && active_decodes.iter().enumerate().all(|(i, s)| {
+                                        !s.tx.is_closed()
+                                            && s.generated_count + 1 < s.max_tokens
+                                            && (cur_positions[i] as usize) + 2
+                                                < (max_seq_len as usize)
+                                    });
+                                if can_spec {
+                                    let mut next_positions = Vec::with_capacity(c);
+                                    let mut alloc_ok = true;
+                                    for (i, s) in active_decodes.iter_mut().enumerate() {
+                                        let np = cur_positions[i] + 1;
+                                        let needed_blk = (np as usize) / KV_BLOCK_SIZE;
+                                        if needed_blk >= s.page_table.len() {
+                                            match kv_mgr.allocate_blocks(1) {
+                                                Ok(blks) => s.page_table.extend_from_slice(&blks),
+                                                Err(_) => {
+                                                    alloc_ok = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        next_positions.push(np);
+                                    }
+                                    if alloc_ok {
+                                        let next_slot = cur_slot ^ 1;
+                                        let next_pts: Vec<&[u32]> = active_decodes
+                                            .iter()
+                                            .map(|s| s.page_table.as_slice())
+                                            .collect();
+                                        if let Ok(ev_next) = engine.submit_decode_batch_async(
+                                            next_slot,
+                                            true,
+                                            &[],
+                                            &next_positions,
+                                            &next_pts,
+                                        ) {
+                                            speculated = Some((next_slot, ev_next, next_positions));
+                                        }
+                                    }
+                                }
+
+                                match engine.wait_decode_batch(cur_slot, cur_ev, c) {
+                                    Ok(next_toks) => {
+                                        let mut all_alive = true;
+                                        let mut finished_indices = Vec::new();
+                                        for (idx, seq) in active_decodes.iter_mut().enumerate() {
+                                            let written = (cur_positions[idx] as usize) + 1;
+                                            seq.register_completed_blocks(&mut kv_mgr, written);
+                                            let alive = advance_sequence_no_release(
+                                                seq,
+                                                next_toks[idx],
+                                                &tokenizer,
+                                                max_seq_len,
+                                            );
+                                            if !alive {
+                                                all_alive = false;
+                                                finished_indices.push(idx);
+                                            }
+                                        }
+
+                                        if all_alive && !shutdown_requested {
+                                            if let Some((s_slot, s_ev, s_pos)) = speculated {
+                                                cur_slot = s_slot;
+                                                cur_ev = s_ev;
+                                                cur_positions = s_pos;
+                                                continue;
+                                            }
+                                            break;
+                                        }
+
+                                        // At least one sequence finished (or shutdown): drain any
+                                        // 1-step-ahead speculative GPU pass before releasing blocks.
+                                        if let Some((s_slot, s_ev, _)) = speculated {
+                                            let _ = engine.wait_decode_batch(s_slot, s_ev, c);
+                                        }
+                                        let mut next_active =
+                                            Vec::with_capacity(active_decodes.len());
+                                        for (idx, seq) in active_decodes.drain(..).enumerate() {
+                                            if finished_indices.contains(&idx)
+                                                || shutdown_requested
+                                            {
+                                                kv_mgr.release_blocks(&seq.page_table);
+                                            } else {
+                                                next_active.push(seq);
+                                            }
+                                        }
+                                        active_decodes = next_active;
+                                        if shutdown_requested {
+                                            return;
+                                        }
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        if let Some((s_slot, s_ev, _)) = speculated {
+                                            let _ = engine.wait_decode_batch(s_slot, s_ev, c);
+                                        }
+                                        for seq in active_decodes.drain(..) {
+                                            let _ = seq.tx.send(TokenEvent::Error(format!(
+                                                "batch decode error: {e}"
+                                            )));
+                                            kv_mgr.release_blocks(&seq.page_table);
+                                        }
+                                        if shutdown_requested {
+                                            return;
+                                        }
+                                        break;
+                                    }
+                                }
                             }
                         }
-                        active_decodes = next_active;
+                        Err(e) => {
+                            for seq in active_decodes.drain(..) {
+                                let _ = seq.tx.send(TokenEvent::Error(format!(
+                                    "batch decode error: {e}"
+                                )));
+                                kv_mgr.release_blocks(&seq.page_table);
+                            }
+                        }
                     }
-                    Err(e) => {
-                        for seq in active_decodes.drain(..) {
-                            let _ = seq
-                                .tx
-                                .send(TokenEvent::Error(format!("batch decode error: {e}")));
-                            kv_mgr.release_blocks(&seq.page_table);
+                } else {
+                    // Synchronous batched decode (sampled requests or interleaving with prefill).
+                    let tok_ids: Vec<u32> =
+                        active_decodes.iter().map(|s| s.next_input_token).collect();
+                    let positions: Vec<u32> = active_decodes.iter().map(|s| s.next_pos).collect();
+                    let pt_refs: Vec<&[u32]> =
+                        active_decodes.iter().map(|s| s.page_table.as_slice()).collect();
+
+                    match engine.decode_batch_paged(&tok_ids, &positions, &pt_refs) {
+                        Ok(out) => {
+                            let mut next_active = Vec::with_capacity(active_decodes.len());
+                            for (idx, mut seq) in active_decodes.drain(..).enumerate() {
+                                let next_tok = if seq.sampler.is_greedy() {
+                                    out.next_token_ids[idx]
+                                } else {
+                                    let recent_start = seq.tokens.len().saturating_sub(64);
+                                    seq.sampler.sample(
+                                        engine.batch_logits(idx),
+                                        &seq.tokens[recent_start..],
+                                    )
+                                };
+                                let written_count = (seq.next_pos as usize) + 1;
+                                seq.register_completed_blocks(&mut kv_mgr, written_count);
+
+                                if finish_or_advance(
+                                    &mut seq,
+                                    next_tok,
+                                    &tokenizer,
+                                    max_seq_len,
+                                    &mut kv_mgr,
+                                ) {
+                                    next_active.push(seq);
+                                }
+                            }
+                            active_decodes = next_active;
+                        }
+                        Err(e) => {
+                            for seq in active_decodes.drain(..) {
+                                let _ = seq.tx.send(TokenEvent::Error(format!(
+                                    "batch decode error: {e}"
+                                )));
+                                kv_mgr.release_blocks(&seq.page_table);
+                            }
                         }
                     }
                 }
@@ -661,6 +1162,7 @@ fn build_health(
     active_prefills: usize,
     active_decodes: usize,
     queued_requests: usize,
+    draft_speculation: bool,
 ) -> SchedulerHealth {
     SchedulerHealth {
         active_prefills,
@@ -673,5 +1175,6 @@ fn build_health(
         kv_free_blocks: stats.free_blocks,
         kv_cached_blocks: stats.cached_unreferenced_blocks,
         kv_active_blocks: stats.active_referenced_blocks,
+        draft_speculation,
     }
 }

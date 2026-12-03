@@ -1,3 +1,4 @@
+pub mod draft;
 pub mod qwen3;
 
 use serde::Serialize;

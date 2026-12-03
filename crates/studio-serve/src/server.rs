@@ -275,7 +275,7 @@ async fn handle_chat_completions(
     };
 
     let rendered = render_qwen3_chat_template(&req.messages, &active_tools, true);
-    let prompt_tokens = match state.tokenizer.encode(&rendered) {
+    let prompt_tokens = match state.tokenizer.encode_cached(&rendered) {
         Ok(ids) => ids,
         Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
@@ -617,7 +617,7 @@ async fn handle_completions(
     if req.prompt.is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "prompt must be non-empty");
     }
-    let prompt_tokens = match state.tokenizer.encode(&req.prompt) {
+    let prompt_tokens = match state.tokenizer.encode_cached(&req.prompt) {
         Ok(ids) => ids,
         Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };

@@ -78,6 +78,51 @@ typedef struct {
     uint32_t shared_blocks[4];
 } BatchAttnParams;
 
+typedef struct {
+    uint64_t src_off;
+    uint64_t dst_off;
+    uint64_t len_bytes;
+    uint64_t shard_len;
+} PackCopyParams;
+
+typedef struct {
+    uint64_t s_off;
+    uint64_t b_off;
+    uint64_t dst_u32_off;
+    uint64_t count_pairs;
+} PackSb2Params;
+
+typedef struct {
+    uint64_t g_off;
+    uint64_t u_off;
+    uint64_t dst_off;
+    uint64_t g_shard_len;
+    uint64_t u_shard_len;
+    uint32_t num_rows;
+    uint32_t row_bytes;
+} PackRowsParams;
+
+typedef struct {
+    uint64_t gs_off;
+    uint64_t gb_off;
+    uint64_t us_off;
+    uint64_t ub_off;
+    uint64_t dst_u32_off;
+    uint32_t num_rows;
+    uint32_t groups_per_row;
+} PackRowsSb2Params;
+
+typedef struct {
+    uint32_t vocab_size;
+    float temperature;
+    float top_p;
+    uint32_t top_k;
+    float rep_penalty;
+    uint32_t use_gpu_prev_token;
+    uint32_t rng_seed_lo;
+    uint32_t rng_seed_hi;
+} SampleParams;
+
 @interface StudioWeightArenaHolder : NSObject
 @property (nonatomic, strong) id<MTLDevice> device;
 @property (nonatomic, strong) id<MTLBuffer> buffer;
@@ -128,14 +173,23 @@ typedef struct {
 @property (nonatomic, strong) id<MTLBuffer> splitMBuf;      // [32 * Q3_MAX_DECODE_SPLITS] f32
 @property (nonatomic, strong) id<MTLBuffer> splitLBuf;      // [32 * Q3_MAX_DECODE_SPLITS] f32
 @property (nonatomic, strong) id<MTLBuffer> splitOBuf;      // [32 * Q3_MAX_DECODE_SPLITS * 128] f32
+@property (nonatomic, strong) id<MTLBuffer> recentRingBuf;     // [66] u32
+@property (nonatomic, strong) id<MTLBuffer> sampleCandIdxBuf;  // [4096] u32
+@property (nonatomic, strong) id<MTLBuffer> sampleCandValBuf;  // [4096] f32
+@property (nonatomic, strong) id<MTLBuffer> sampleCandCntBuf;  // [1] u32
 
-// Batched prefill / concurrent decode scratch buffers (~28 MiB total, zero alloc per step)
-@property (nonatomic, strong) id<MTLBuffer> batchTokenIdsBuf;     // [128] u32
-@property (nonatomic, strong) id<MTLBuffer> batchPositionsBuf;    // [128] u32
-@property (nonatomic, strong) id<MTLBuffer> batchSeqIdsBuf;       // [128] u32
-@property (nonatomic, strong) id<MTLBuffer> batchLogitIndicesBuf; // [16] u32
-@property (nonatomic, strong) id<MTLBuffer> batchRopeCsBuf;       // [128 * 128] f32
-@property (nonatomic, strong) id<MTLBuffer> batchSeqPageTablesBuf;// [16 * num_blocks] u32
+// Batched prefill / concurrent decode scratch buffers (~48 MiB total, zero alloc per step)
+@property (nonatomic, strong) id<MTLBuffer> batchTokenIdsBuf;     // [512] u32 (slot 0)
+@property (nonatomic, strong) id<MTLBuffer> batchTokenIdsBuf1;    // [512] u32 (slot 1)
+@property (nonatomic, strong) id<MTLBuffer> batchPositionsBuf;    // [512] u32 (slot 0)
+@property (nonatomic, strong) id<MTLBuffer> batchPositionsBuf1;   // [512] u32 (slot 1)
+@property (nonatomic, strong) id<MTLBuffer> batchSeqIdsBuf;       // [512] u32 (slot 0)
+@property (nonatomic, strong) id<MTLBuffer> batchSeqIdsBuf1;      // [512] u32 (slot 1)
+@property (nonatomic, strong) id<MTLBuffer> batchLogitIndicesBuf; // [64] u32 (slot 0)
+@property (nonatomic, strong) id<MTLBuffer> batchLogitIndicesBuf1;// [64] u32 (slot 1)
+@property (nonatomic, strong) id<MTLBuffer> ropeInvFreqBuf;       // [64] f32 precomputed once on GPU!
+@property (nonatomic, strong) id<MTLBuffer> batchSeqPageTablesBuf;// [16 * num_blocks] u32 (slot 0)
+@property (nonatomic, strong) id<MTLBuffer> batchSeqPageTablesBuf1;// [16 * num_blocks] u32 (slot 1)
 @property (nonatomic, strong) id<MTLBuffer> batchHBuf;            // [128 * 2048] f32
 @property (nonatomic, strong) id<MTLBuffer> batchHNormBuf;        // [128 * 2048] f32
 @property (nonatomic, strong) id<MTLBuffer> batchQkvBuf;          // [128 * 5120] f32
@@ -149,8 +203,8 @@ typedef struct {
 @property (nonatomic, strong) id<MTLBuffer> batchExpertCountsBuf; // [128] u32
 @property (nonatomic, strong) id<MTLBuffer> batchExpertOffsetsBuf;// [129] u32
 @property (nonatomic, strong) id<MTLBuffer> batchActiveExpertsBuf;// [129] u32
-@property (nonatomic, strong) id<MTLBuffer> batchMoeTileExpertBuf;// [320] u32
-@property (nonatomic, strong) id<MTLBuffer> batchMoeTileC0Buf;    // [320] u32
+@property (nonatomic, strong) id<MTLBuffer> batchMoeTileExpertBuf;// [512] u32
+@property (nonatomic, strong) id<MTLBuffer> batchMoeTileC0Buf;    // [512] u32
 @property (nonatomic, strong) id<MTLBuffer> batchSortedTokBuf;    // [128 * 8] u32
 @property (nonatomic, strong) id<MTLBuffer> batchSortedSlotBuf;   // [128 * 8] u32
 @property (nonatomic, strong) id<MTLBuffer> batchSortedWeightBuf; // [128 * 8] f32
@@ -159,7 +213,8 @@ typedef struct {
 @property (nonatomic, strong) id<MTLBuffer> batchLogitsBuf;       // [16 * 151936] f32
 @property (nonatomic, strong) id<MTLBuffer> batchArgmaxPvBuf;     // [16 * 32] f32
 @property (nonatomic, strong) id<MTLBuffer> batchArgmaxPiBuf;     // [16 * 32] u32
-@property (nonatomic, strong) id<MTLBuffer> batchArgmaxOutBuf;    // [16] u32
+@property (nonatomic, strong) id<MTLBuffer> batchArgmaxOutBuf;    // [64] u32 (slot 0)
+@property (nonatomic, strong) id<MTLBuffer> batchArgmaxOutBuf1;   // [64] u32 (slot 1)
 
 @property (nonatomic, strong) id<MTLLibrary> library;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoEmbed;
@@ -177,6 +232,9 @@ typedef struct {
 @property (nonatomic, strong) id<MTLComputePipelineState> psoMoeDown;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoArgmaxStage1;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoArgmax;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoSampleRepPenalty;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoSampleCollectCands;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoSampleSelectToken;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoCopyTrace;
 
 // Batched PSOs
@@ -217,27 +275,6 @@ typedef struct {
 
 @implementation StudioQwen3Holder
 @end
-
-static id<MTLComputePipelineState> load_pso(
-    id<MTLDevice> device,
-    id<MTLLibrary> lib,
-    NSString *name,
-    char *err_buf,
-    size_t err_buf_len)
-{
-    id<MTLFunction> fn = [lib newFunctionWithName:name];
-    if (!fn) {
-        set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"Missing Metal kernel '%@'", name]);
-        return nil;
-    }
-    NSError *err = nil;
-    id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&err];
-    if (!pso) {
-        set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"PSO '%@' failed: %@", name, err.localizedDescription]);
-        return nil;
-    }
-    return pso;
-}
 
 static inline uint64_t push_uniform(
     uint8_t *base_ptr,
@@ -291,14 +328,32 @@ void studio_weight_arena_free(StudioWeightArena *arena) {
     }
 }
 
-StudioQwen3Engine *studio_qwen3_engine_create(
+id<MTLBuffer> studio_weight_arena_mtl_buffer(StudioWeightArena *arena) {
+    if (!arena) return nil;
+    StudioWeightArenaHolder *h = (__bridge StudioWeightArenaHolder *)arena;
+    return h.buffer;
+}
+
+id<MTLDevice> studio_weight_arena_mtl_device(StudioWeightArena *arena) {
+    if (!arena) return nil;
+    StudioWeightArenaHolder *h = (__bridge StudioWeightArenaHolder *)arena;
+    return h.device;
+}
+
+static StudioQwen3Engine *create_engine_impl(
     const uint8_t *metallib_bytes,
     size_t metallib_len,
     StudioWeightArena *arena,
     const Q3ModelAddrs *addrs,
+    const Q3ShardSlice *shards,
+    uint32_t num_shards,
+    const Q3PackOp *ops,
+    uint32_t num_ops,
     uint32_t max_seq_len,
     float rms_eps,
     float rope_theta,
+    double *out_gpu_pack_ms,
+    double *out_engine_init_ms,
     char *err_buf,
     size_t err_buf_len)
 {
@@ -306,7 +361,12 @@ StudioQwen3Engine *studio_qwen3_engine_create(
         set_err(err_buf, err_buf_len, @"Invalid arguments to studio_qwen3_engine_create");
         return NULL;
     }
+    if (num_shards > 8u) {
+        set_err(err_buf, err_buf_len, @"GPU pack supports at most 8 safetensors shards");
+        return NULL;
+    }
     @autoreleasepool {
+        double t_init0 = now_ms();
         StudioWeightArenaHolder *arena_h = (__bridge StudioWeightArenaHolder *)arena;
         id<MTLDevice> device = arena_h.device;
 
@@ -339,6 +399,193 @@ StudioQwen3Engine *studio_qwen3_engine_create(
         if (!counter_heap) {
             set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"CounterHeap failed: %@", err.localizedDescription]);
             return NULL;
+        }
+
+        id<MTLSharedEvent> shared_event = [device newSharedEvent];
+        dispatch_data_t lib_data = dispatch_data_create(
+            metallib_bytes,
+            metallib_len,
+            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+            DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        id<MTLLibrary> lib = [device newLibraryWithData:lib_data error:&err];
+        if (!lib) {
+            set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"newLibraryWithData failed: %@", err.localizedDescription]);
+            return NULL;
+        }
+
+        // Optional async zero-copy GPU weight packing:
+        // Wraps mmap'd safetensors shards via newBufferWithBytesNoCopy and submits ONE barrier-free
+        // Metal 4 command buffer that wires & packs all 16 GiB at ~455 GB/s CONCURRENTLY while the
+        // CPU allocates KV cache/scratch buffers and compiles all 47 inference PSOs in parallel!
+        bool launched_gpu_pack = false;
+        double t_pack_start = 0.0;
+        id<MTLResidencySet> pack_rs = nil;
+        id<MTLBuffer> pack_u_buf = nil;
+        id<MTLBuffer> shard_bufs[8] = { nil };
+        if (shards && num_shards > 0u && ops && num_ops > 0u) {
+            t_pack_start = now_ms();
+            for (uint32_t i = 0; i < num_shards; ++i) {
+                size_t alen = (shards[i].len + 16383u) & ~(size_t)16383u;
+                shard_bufs[i] = [device newBufferWithBytesNoCopy:(void *)shards[i].ptr
+                                                          length:alen
+                                                         options:MTLResourceStorageModeShared
+                                                     deallocator:nil];
+                if (!shard_bufs[i]) {
+                    set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"newBufferWithBytesNoCopy failed for shard %u (len=%zu)", i, alen]);
+                    return NULL;
+                }
+            }
+
+            static NSString * const kPackNames[4] = {
+                @"q3_pack_copy_bytes",
+                @"q3_pack_interleave_sb2",
+                @"q3_pack_interleave_rows",
+                @"q3_pack_interleave_rows_sb2",
+            };
+            void *raw_pack_psos[4] = { NULL };
+            void **p_pack = raw_pack_psos;
+            dispatch_apply(4, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+                @autoreleasepool {
+                    id<MTLFunction> fn = [lib newFunctionWithName:kPackNames[i]];
+                    if (!fn) return;
+                    NSError *perr = nil;
+                    id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&perr];
+                    if (pso) p_pack[i] = (void *)CFBridgingRetain(pso);
+                }
+            });
+            id<MTLComputePipelineState> psoPackCopy = raw_pack_psos[0] ? (__bridge_transfer id<MTLComputePipelineState>)raw_pack_psos[0] : nil;
+            id<MTLComputePipelineState> psoPackSb2 = raw_pack_psos[1] ? (__bridge_transfer id<MTLComputePipelineState>)raw_pack_psos[1] : nil;
+            id<MTLComputePipelineState> psoPackRows = raw_pack_psos[2] ? (__bridge_transfer id<MTLComputePipelineState>)raw_pack_psos[2] : nil;
+            id<MTLComputePipelineState> psoPackRowsSb2 = raw_pack_psos[3] ? (__bridge_transfer id<MTLComputePipelineState>)raw_pack_psos[3] : nil;
+            if (!psoPackCopy || !psoPackSb2 || !psoPackRows || !psoPackRowsSb2) {
+                set_err(err_buf, err_buf_len, @"Failed to compile GPU weight-packing PSOs");
+                return NULL;
+            }
+
+            size_t u_bytes = (((size_t)num_ops * 64u) + 4095u) & ~(size_t)4095u;
+            pack_u_buf = [device newBufferWithLength:u_bytes options:MTLResourceStorageModeShared];
+            if (!pack_u_buf) {
+                set_err(err_buf, err_buf_len, @"Failed to allocate GPU pack uniform buffer");
+                return NULL;
+            }
+
+            MTLResidencySetDescriptor *prs_desc = [[MTLResidencySetDescriptor alloc] init];
+            prs_desc.initialCapacity = num_shards + 2u;
+            prs_desc.label = @"studio.qwen3.gpu_pack_residency";
+            pack_rs = [device newResidencySetWithDescriptor:prs_desc error:&err];
+            if (!pack_rs) {
+                set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"Pack ResidencySet failed: %@", err.localizedDescription]);
+                return NULL;
+            }
+            id<MTLAllocation> pack_allocs[10];
+            uint32_t pa_cnt = 0u;
+            pack_allocs[pa_cnt++] = arena_h.buffer;
+            pack_allocs[pa_cnt++] = pack_u_buf;
+            for (uint32_t i = 0; i < num_shards; ++i) {
+                pack_allocs[pa_cnt++] = shard_bufs[i];
+            }
+            [pack_rs addAllocations:pack_allocs count:pa_cnt];
+            [pack_rs commit];
+            [pack_rs requestResidency];
+            [queue addResidencySet:pack_rs];
+
+            uint8_t *pu_ptr = (uint8_t *)pack_u_buf.contents;
+            uint64_t pu_gpu = pack_u_buf.gpuAddress;
+            size_t pu_cur = 0;
+            uint64_t dst_gpu = arena_h.buffer.gpuAddress;
+
+            [allocator reset];
+            [cb beginCommandBufferWithAllocator:allocator];
+            id<MTL4ComputeCommandEncoder> penc = [cb computeCommandEncoder];
+
+            for (uint32_t i = 0; i < num_ops; ++i) {
+                const Q3PackOp *op = &ops[i];
+                if (op->kind == Q3_PACK_COPY) {
+                    PackCopyParams cp = {
+                        .src_off = op->src_off0,
+                        .dst_off = op->dst_off,
+                        .len_bytes = op->len_or_count,
+                        .shard_len = (uint64_t)shards[op->shard0].len,
+                    };
+                    uint64_t p_addr = push_uniform(pu_ptr, pu_gpu, &pu_cur, &cp, sizeof(cp));
+                    [penc setComputePipelineState:psoPackCopy];
+                    [arg_table setAddress:shard_bufs[op->shard0].gpuAddress atIndex:0];
+                    [arg_table setAddress:dst_gpu atIndex:1];
+                    [arg_table setAddress:p_addr atIndex:2];
+                    [penc setArgumentTable:arg_table];
+                    uint64_t threads = (op->len_or_count + 15u) >> 4;
+                    NSUInteger tgs = (NSUInteger)((threads + 255u) >> 8);
+                    if (tgs == 0) tgs = 1;
+                    [penc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else if (op->kind == Q3_PACK_INTERLEAVE_SB2) {
+                    PackSb2Params sp = {
+                        .s_off = op->src_off0,
+                        .b_off = op->src_off1,
+                        .dst_u32_off = op->dst_off >> 2,
+                        .count_pairs = op->len_or_count,
+                    };
+                    uint64_t p_addr = push_uniform(pu_ptr, pu_gpu, &pu_cur, &sp, sizeof(sp));
+                    [penc setComputePipelineState:psoPackSb2];
+                    [arg_table setAddress:shard_bufs[op->shard0].gpuAddress atIndex:0];
+                    [arg_table setAddress:shard_bufs[op->shard1].gpuAddress atIndex:1];
+                    [arg_table setAddress:dst_gpu atIndex:2];
+                    [arg_table setAddress:p_addr atIndex:3];
+                    [penc setArgumentTable:arg_table];
+                    uint64_t threads = (op->len_or_count + 3u) >> 2;
+                    NSUInteger tgs = (NSUInteger)((threads + 255u) >> 8);
+                    if (tgs == 0) tgs = 1;
+                    [penc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else if (op->kind == Q3_PACK_INTERLEAVE_ROWS) {
+                    PackRowsParams rp = {
+                        .g_off = op->src_off0,
+                        .u_off = op->src_off1,
+                        .dst_off = op->dst_off,
+                        .g_shard_len = (uint64_t)shards[op->shard0].len,
+                        .u_shard_len = (uint64_t)shards[op->shard1].len,
+                        .num_rows = op->param0,
+                        .row_bytes = op->param1,
+                    };
+                    uint64_t p_addr = push_uniform(pu_ptr, pu_gpu, &pu_cur, &rp, sizeof(rp));
+                    [penc setComputePipelineState:psoPackRows];
+                    [arg_table setAddress:shard_bufs[op->shard0].gpuAddress atIndex:0];
+                    [arg_table setAddress:shard_bufs[op->shard1].gpuAddress atIndex:1];
+                    [arg_table setAddress:dst_gpu atIndex:2];
+                    [arg_table setAddress:p_addr atIndex:3];
+                    [penc setArgumentTable:arg_table];
+                    NSUInteger gx = (op->param0 < 4096u) ? op->param0 : 4096u;
+                    NSUInteger gy = (op->param0 + 4095u) / 4096u;
+                    [penc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                } else if (op->kind == Q3_PACK_INTERLEAVE_ROWS_SB2) {
+                    PackRowsSb2Params rsp = {
+                        .gs_off = op->src_off0,
+                        .gb_off = op->src_off1,
+                        .us_off = op->src_off2,
+                        .ub_off = op->src_off3,
+                        .dst_u32_off = op->dst_off >> 2,
+                        .num_rows = op->param0,
+                        .groups_per_row = op->param1,
+                    };
+                    uint64_t p_addr = push_uniform(pu_ptr, pu_gpu, &pu_cur, &rsp, sizeof(rsp));
+                    [penc setComputePipelineState:psoPackRowsSb2];
+                    [arg_table setAddress:shard_bufs[op->shard0].gpuAddress atIndex:0];
+                    [arg_table setAddress:shard_bufs[op->shard1].gpuAddress atIndex:1];
+                    [arg_table setAddress:shard_bufs[op->shard2].gpuAddress atIndex:2];
+                    [arg_table setAddress:shard_bufs[op->shard3].gpuAddress atIndex:3];
+                    [arg_table setAddress:dst_gpu atIndex:4];
+                    [arg_table setAddress:p_addr atIndex:5];
+                    [penc setArgumentTable:arg_table];
+                    uint64_t total = (uint64_t)op->param0 * (uint64_t)op->param1;
+                    NSUInteger tgs = (NSUInteger)((total + 255u) >> 8);
+                    if (tgs == 0) tgs = 1;
+                    [penc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+            }
+            [penc endEncoding];
+            [cb endCommandBuffer];
+            id<MTL4CommandBuffer> cbs[1] = { cb };
+            [queue commit:cbs count:1];
+            [queue signalEvent:shared_event value:1];
+            launched_gpu_pack = true;
         }
 
         // Strict 16-bit (bfloat16) Paged KV cache: [48, 4, num_blocks, 16, 128] * 2 bytes each for K and V
@@ -381,75 +628,85 @@ StudioQwen3Engine *studio_qwen3_engine_create(
         id<MTLBuffer> split_m_buf = [device newBufferWithLength:32u * Q3_MAX_DECODE_SPLITS * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> split_l_buf = [device newBufferWithLength:32u * Q3_MAX_DECODE_SPLITS * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> split_o_buf = [device newBufferWithLength:32u * Q3_MAX_DECODE_SPLITS * 128u * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> recent_ring_buf = [device newBufferWithLength:66u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        memset(recent_ring_buf.contents, 0, 66u * sizeof(uint32_t));
+        id<MTLBuffer> sample_cidx_buf = [device newBufferWithLength:4096u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> sample_cval_buf = [device newBufferWithLength:4096u * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> sample_ccnt_buf = [device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
 
-        // Batched prefill / concurrent decode buffers
+        // Batched prefill / concurrent decode buffers (double-buffered input/output slots 0 & 1)
         id<MTLBuffer> b_tok_buf = [device newBufferWithLength:Q3_MAX_BATCH_TOKENS * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_tok_buf1 = [device newBufferWithLength:Q3_MAX_BATCH_TOKENS * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_pos_buf = [device newBufferWithLength:Q3_MAX_BATCH_TOKENS * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_pos_buf1 = [device newBufferWithLength:Q3_MAX_BATCH_TOKENS * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_seq_buf = [device newBufferWithLength:Q3_MAX_BATCH_TOKENS * sizeof(uint32_t) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_lidx_buf = [device newBufferWithLength:Q3_MAX_BATCH_SEQS * sizeof(uint32_t) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_rope_buf = [device newBufferWithLength:Q3_MAX_BATCH_TOKENS * 128u * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_seq_buf1 = [device newBufferWithLength:Q3_MAX_BATCH_TOKENS * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_lidx_buf = [device newBufferWithLength:Q3_MAX_LOGIT_TOKENS * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_lidx_buf1 = [device newBufferWithLength:Q3_MAX_LOGIT_TOKENS * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> rope_inv_freq_buf = [device newBufferWithLength:64u * sizeof(float) options:MTLResourceStorageModeShared];
+        {
+            float *inv_f = (float *)rope_inv_freq_buf.contents;
+            float log2_theta = log2f(rope_theta);
+            for (uint32_t i = 0; i < 64u; ++i) {
+                inv_f[i] = exp2f((-2.0f * (float)i * (1.0f / 128.0f)) * log2_theta);
+            }
+        }
         id<MTLBuffer> b_pt_buf = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_SEQS * (size_t)num_blocks * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_pt_buf1 = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_SEQS * (size_t)num_blocks * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_h_buf = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_TOKENS * Q3_HIDDEN_DIM * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_hn_buf = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_TOKENS * Q3_HIDDEN_DIM * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_qkv_buf = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_TOKENS * 5120u * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_attn_buf = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_TOKENS * 4096u * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_sm_buf = [device newBufferWithLength:(size_t)32u * 32u * 32u * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_sl_buf = [device newBufferWithLength:(size_t)32u * 32u * 32u * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_so_buf = [device newBufferWithLength:(size_t)32u * 32u * 32u * 128u * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_sm_buf = [device newBufferWithLength:(size_t)64u * 32u * 32u * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_sl_buf = [device newBufferWithLength:(size_t)64u * 32u * 32u * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_so_buf = [device newBufferWithLength:(size_t)64u * 32u * 32u * 128u * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_rlog_buf = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_TOKENS * 128u * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_tids_buf = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_TOKENS * 8u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_tw_buf = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_TOKENS * 8u * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_ecnt_buf = [device newBufferWithLength:128u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_eoff_buf = [device newBufferWithLength:129u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_aexp_buf = [device newBufferWithLength:129u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_mte_buf = [device newBufferWithLength:320u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_mtc_buf = [device newBufferWithLength:320u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_mte_buf = [device newBufferWithLength:512u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_mtc_buf = [device newBufferWithLength:512u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_stok_buf = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_TOKENS * 8u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_sslot_buf = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_TOKENS * 8u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_sw_buf = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_TOKENS * 8u * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_mact_buf = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_TOKENS * 8u * 768u * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_mout_buf = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_TOKENS * 8u * Q3_HIDDEN_DIM * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_logits_buf = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_SEQS * Q3_VOCAB_SIZE * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_apv_buf = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_SEQS * 32u * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_api_buf = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_SEQS * 32u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_aout_buf = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_SEQS * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_logits_buf = [device newBufferWithLength:(size_t)Q3_MAX_LOGIT_TOKENS * Q3_VOCAB_SIZE * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_apv_buf = [device newBufferWithLength:(size_t)Q3_MAX_LOGIT_TOKENS * 32u * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_api_buf = [device newBufferWithLength:(size_t)Q3_MAX_LOGIT_TOKENS * 32u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_aout_buf = [device newBufferWithLength:(size_t)Q3_MAX_LOGIT_TOKENS * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_aout_buf1 = [device newBufferWithLength:(size_t)Q3_MAX_LOGIT_TOKENS * sizeof(uint32_t) options:MTLResourceStorageModeShared];
 
         MTLResidencySetDescriptor *rs_desc = [[MTLResidencySetDescriptor alloc] init];
-        rs_desc.initialCapacity = 64;
+        rs_desc.initialCapacity = 72;
         rs_desc.label = @"studio.qwen3.residency";
         id<MTLResidencySet> residency_set = [device newResidencySetWithDescriptor:rs_desc error:&err];
         if (!residency_set) {
             set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"ResidencySet failed: %@", err.localizedDescription]);
             return NULL;
         }
-        id<MTLAllocation> all_allocs[57] = {
+        id<MTLAllocation> all_allocs[67] = {
             arena_h.buffer, k_cache, v_cache,
             h_buf, h_norm_buf, q_buf, k_buf, v_buf, attn_out_buf, router_logits_buf,
             topk_ids_buf, topk_w_buf, moe_act_buf, logits_buf, argmax_pv_buf, argmax_pi_buf,
             argmax_buf, argmax_buf1, trace_buf, uniform_buf, uniform_buf1,
             id_pt_buf, custom_pt_buf, custom_pt_buf1, split_m_buf, split_l_buf, split_o_buf,
-            b_tok_buf, b_pos_buf, b_seq_buf, b_lidx_buf, b_rope_buf, b_pt_buf,
+            recent_ring_buf, sample_cidx_buf, sample_cval_buf, sample_ccnt_buf,
+            b_tok_buf, b_tok_buf1, b_pos_buf, b_pos_buf1, b_seq_buf, b_seq_buf1,
+            b_lidx_buf, b_lidx_buf1, rope_inv_freq_buf, b_pt_buf, b_pt_buf1,
             b_h_buf, b_hn_buf, b_qkv_buf, b_attn_buf, b_sm_buf, b_sl_buf, b_so_buf,
             b_rlog_buf, b_tids_buf, b_tw_buf, b_ecnt_buf, b_eoff_buf, b_aexp_buf,
             b_mte_buf, b_mtc_buf,
             b_stok_buf, b_sslot_buf, b_sw_buf, b_mact_buf, b_mout_buf,
-            b_logits_buf, b_apv_buf, b_api_buf, b_aout_buf
+            b_logits_buf, b_apv_buf, b_api_buf, b_aout_buf, b_aout_buf1
         };
-        [residency_set addAllocations:all_allocs count:57];
+        [residency_set addAllocations:all_allocs count:67];
         [residency_set commit];
-        [residency_set requestResidency];
-        [queue addResidencySet:residency_set];
-
-        id<MTLSharedEvent> shared_event = [device newSharedEvent];
-        dispatch_data_t lib_data = dispatch_data_create(
-            metallib_bytes,
-            metallib_len,
-            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
-            DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        id<MTLLibrary> lib = [device newLibraryWithData:lib_data error:&err];
-        if (!lib) {
-            set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"newLibraryWithData failed: %@", err.localizedDescription]);
-            return NULL;
+        if (!launched_gpu_pack) {
+            [residency_set requestResidency];
+            [queue addResidencySet:residency_set];
         }
 
         StudioQwen3Holder *h = [[StudioQwen3Holder alloc] init];
@@ -463,7 +720,7 @@ StudioQwen3Engine *studio_qwen3_engine_create(
         h.counterHeap = counter_heap;
         h.residencySet = residency_set;
         h.sharedEvent = shared_event;
-        h.nextEventValue = 0;
+        h.nextEventValue = launched_gpu_pack ? 1 : 0;
 
         h.weightArenaBuf = arena_h.buffer;
         h.kCacheBuf = k_cache;
@@ -492,12 +749,21 @@ StudioQwen3Engine *studio_qwen3_engine_create(
         h.splitMBuf = split_m_buf;
         h.splitLBuf = split_l_buf;
         h.splitOBuf = split_o_buf;
+        h.recentRingBuf = recent_ring_buf;
+        h.sampleCandIdxBuf = sample_cidx_buf;
+        h.sampleCandValBuf = sample_cval_buf;
+        h.sampleCandCntBuf = sample_ccnt_buf;
         h.batchTokenIdsBuf = b_tok_buf;
+        h.batchTokenIdsBuf1 = b_tok_buf1;
         h.batchPositionsBuf = b_pos_buf;
+        h.batchPositionsBuf1 = b_pos_buf1;
         h.batchSeqIdsBuf = b_seq_buf;
+        h.batchSeqIdsBuf1 = b_seq_buf1;
         h.batchLogitIndicesBuf = b_lidx_buf;
-        h.batchRopeCsBuf = b_rope_buf;
+        h.batchLogitIndicesBuf1 = b_lidx_buf1;
+        h.ropeInvFreqBuf = rope_inv_freq_buf;
         h.batchSeqPageTablesBuf = b_pt_buf;
+        h.batchSeqPageTablesBuf1 = b_pt_buf1;
         h.batchHBuf = b_h_buf;
         h.batchHNormBuf = b_hn_buf;
         h.batchQkvBuf = b_qkv_buf;
@@ -522,73 +788,217 @@ StudioQwen3Engine *studio_qwen3_engine_create(
         h.batchArgmaxPvBuf = b_apv_buf;
         h.batchArgmaxPiBuf = b_api_buf;
         h.batchArgmaxOutBuf = b_aout_buf;
+        h.batchArgmaxOutBuf1 = b_aout_buf1;
         h.library = lib;
 
-        h.psoEmbed = load_pso(device, lib, @"q3_embed_q4", err_buf, err_buf_len);
-        h.psoRmsNorm = load_pso(device, lib, @"q3_rmsnorm_f32_bf16", err_buf, err_buf_len);
-        h.psoFusedRmsQkv = load_pso(device, lib, @"q3_fused_rms_qkv_q4", err_buf, err_buf_len);
-        h.psoOProj = load_pso(device, lib, @"q3_oproj_q4_add_residual", err_buf, err_buf_len);
-        h.psoGemvQ4 = load_pso(device, lib, @"q3_gemv_q4_k2048_4096", err_buf, err_buf_len);
-        h.psoQkRopeKv = load_pso(device, lib, @"q3_qk_norm_rope_kv_append", err_buf, err_buf_len);
-        h.psoGqaAttn = load_pso(device, lib, @"q3_gqa_decode_attn", err_buf, err_buf_len);
-        h.psoGqaSplitKv = load_pso(device, lib, @"q3_gqa_decode_splitkv", err_buf, err_buf_len);
-        h.psoGqaSplitKvReduce = load_pso(device, lib, @"q3_gqa_decode_splitkv_reduce", err_buf, err_buf_len);
-        h.psoRouterGemv = load_pso(device, lib, @"q3_moe_router_q8_gemv", err_buf, err_buf_len);
-        h.psoRouterQ8 = load_pso(device, lib, @"q3_moe_router_q8_topk8", err_buf, err_buf_len);
-        h.psoMoeGateUp = load_pso(device, lib, @"q3_moe_gate_up_swiglu_q4", err_buf, err_buf_len);
-        h.psoMoeDown = load_pso(device, lib, @"q3_moe_down_weighted_add_q4", err_buf, err_buf_len);
-        h.psoArgmaxStage1 = load_pso(device, lib, @"q3_argmax_stage1", err_buf, err_buf_len);
-        h.psoArgmax = load_pso(device, lib, @"q3_argmax_f32", err_buf, err_buf_len);
-        h.psoCopyTrace = load_pso(device, lib, @"q3_copy_trace_slot", err_buf, err_buf_len);
+        // Build all 47 compute pipeline states in parallel across M4 Max CPU cores.
+        static NSString * const kPsoNames[47] = {
+            @"q3_embed_q4",
+            @"q3_rmsnorm_f32_bf16",
+            @"q3_fused_rms_qkv_q4",
+            @"q3_oproj_q4_add_residual",
+            @"q3_gemv_q4_k2048_4096",
+            @"q3_qk_norm_rope_kv_append",
+            @"q3_gqa_decode_attn",
+            @"q3_gqa_decode_splitkv",
+            @"q3_gqa_decode_splitkv_reduce",
+            @"q3_moe_router_q8_gemv",
+            @"q3_moe_router_q8_topk8",
+            @"q3_moe_gate_up_swiglu_q4",
+            @"q3_moe_down_weighted_add_q4",
+            @"q3_argmax_stage1",
+            @"q3_argmax_f32",
+            @"q3_sample_rep_penalty_inplace",
+            @"q3_sample_collect_cands",
+            @"q3_sample_select_token",
+            @"q3_copy_trace_slot",
+            @"q3_batch_embed_q4",
+            @"q3_batch_rmsnorm_f32_bf16",
+            @"q3_batch_final_rmsnorm_indexed",
+            @"q3_batch_gemm_q4",
+            @"q3_batch_gemm_q4_sgmm",
+            @"q3_batch_gemm_q4_sgmm_m8",
+            @"q3_batch_gemm_q4_sgmm_m8_n16",
+            @"q3_batch_gemm_q4_sgmm_m8_n8_sk4",
+            @"q3_batch_qk_rope_kv_append",
+            @"q3_batch_prefill_gqa_attn",
+            @"q3_batch_prefill_gqa_sgmm",
+            @"q3_batch_decode_gqa_splitkv",
+            @"q3_batch_decode_gqa_reduce",
+            @"q3_batch_router_q8",
+            @"q3_batch_fused_rms_router_q8",
+            @"q3_batch_router_q8_sgmm",
+            @"q3_batch_router_topk8",
+            @"q3_batch_route_bucket",
+            @"q3_batch_topk8_and_bucket",
+            @"q3_batch_moe_gate_up_q4",
+            @"q3_batch_moe_gate_up_sgmm",
+            @"q3_batch_moe_gate_up_sgmm_m32",
+            @"q3_batch_moe_down_q4",
+            @"q3_batch_moe_down_sgmm",
+            @"q3_batch_moe_down_sgmm_m32",
+            @"q3_batch_moe_reduce",
+            @"q3_batch_argmax_stage1",
+            @"q3_batch_argmax_f32",
+        };
+        void *raw_psos[47] = { NULL };
+        void *raw_errs[47] = { NULL };
+        void **p_psos = raw_psos;
+        void **p_errs = raw_errs;
+        dispatch_apply(47, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+            @autoreleasepool {
+                NSString *name = kPsoNames[i];
+                id<MTLFunction> fn = [lib newFunctionWithName:name];
+                if (!fn) {
+                    NSString *emsg = [NSString stringWithFormat:@"Missing Metal kernel '%@'", name];
+                    p_errs[i] = (void *)CFBridgingRetain(emsg);
+                    return;
+                }
+                NSError *perr = nil;
+                id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&perr];
+                if (!pso) {
+                    NSString *emsg = [NSString stringWithFormat:@"PSO '%@' failed: %@", name, perr.localizedDescription];
+                    p_errs[i] = (void *)CFBridgingRetain(emsg);
+                    return;
+                }
+                p_psos[i] = (void *)CFBridgingRetain(pso);
+            }
+        });
 
-        h.psoBatchEmbed = load_pso(device, lib, @"q3_batch_embed_q4", err_buf, err_buf_len);
-        h.psoBatchRmsNorm = load_pso(device, lib, @"q3_batch_rmsnorm_f32_bf16", err_buf, err_buf_len);
-        h.psoBatchFinalRmsNorm = load_pso(device, lib, @"q3_batch_final_rmsnorm_indexed", err_buf, err_buf_len);
-        h.psoBatchGemmQ4 = load_pso(device, lib, @"q3_batch_gemm_q4", err_buf, err_buf_len);
-        h.psoBatchGemmQ4Sgmm = load_pso(device, lib, @"q3_batch_gemm_q4_sgmm", err_buf, err_buf_len);
-        h.psoBatchGemmQ4SgmmM8 = load_pso(device, lib, @"q3_batch_gemm_q4_sgmm_m8", err_buf, err_buf_len);
-        h.psoBatchGemmQ4SgmmM8N16 = load_pso(device, lib, @"q3_batch_gemm_q4_sgmm_m8_n16", err_buf, err_buf_len);
-        h.psoBatchGemmQ4SgmmM8N8Sk4 = load_pso(device, lib, @"q3_batch_gemm_q4_sgmm_m8_n8_sk4", err_buf, err_buf_len);
-        h.psoBatchQkRopeKv = load_pso(device, lib, @"q3_batch_qk_rope_kv_append", err_buf, err_buf_len);
-        h.psoBatchPrefillAttn = load_pso(device, lib, @"q3_batch_prefill_gqa_attn", err_buf, err_buf_len);
-        h.psoBatchPrefillAttnSgmm = load_pso(device, lib, @"q3_batch_prefill_gqa_sgmm", err_buf, err_buf_len);
-        h.psoBatchDecodeSplitKv = load_pso(device, lib, @"q3_batch_decode_gqa_splitkv", err_buf, err_buf_len);
-        h.psoBatchDecodeReduce = load_pso(device, lib, @"q3_batch_decode_gqa_reduce", err_buf, err_buf_len);
-        h.psoBatchRouterQ8 = load_pso(device, lib, @"q3_batch_router_q8", err_buf, err_buf_len);
-        h.psoBatchFusedRmsRouterQ8 = load_pso(device, lib, @"q3_batch_fused_rms_router_q8", err_buf, err_buf_len);
-        h.psoBatchRouterQ8Sgmm = load_pso(device, lib, @"q3_batch_router_q8_sgmm", err_buf, err_buf_len);
-        h.psoBatchRouterTopk8 = load_pso(device, lib, @"q3_batch_router_topk8", err_buf, err_buf_len);
-        h.psoBatchRouteBucket = load_pso(device, lib, @"q3_batch_route_bucket", err_buf, err_buf_len);
-        h.psoBatchTopk8AndBucket = load_pso(device, lib, @"q3_batch_topk8_and_bucket", err_buf, err_buf_len);
-        h.psoBatchMoeGateUp = load_pso(device, lib, @"q3_batch_moe_gate_up_q4", err_buf, err_buf_len);
-        h.psoBatchMoeGateUpSgmm = load_pso(device, lib, @"q3_batch_moe_gate_up_sgmm", err_buf, err_buf_len);
-        h.psoBatchMoeGateUpSgmmM32 = load_pso(device, lib, @"q3_batch_moe_gate_up_sgmm_m32", err_buf, err_buf_len);
-        h.psoBatchMoeDown = load_pso(device, lib, @"q3_batch_moe_down_q4", err_buf, err_buf_len);
-        h.psoBatchMoeDownSgmm = load_pso(device, lib, @"q3_batch_moe_down_sgmm", err_buf, err_buf_len);
-        h.psoBatchMoeDownSgmmM32 = load_pso(device, lib, @"q3_batch_moe_down_sgmm_m32", err_buf, err_buf_len);
-        h.psoBatchMoeReduce = load_pso(device, lib, @"q3_batch_moe_reduce", err_buf, err_buf_len);
-        h.psoBatchArgmaxStage1 = load_pso(device, lib, @"q3_batch_argmax_stage1", err_buf, err_buf_len);
-        h.psoBatchArgmax = load_pso(device, lib, @"q3_batch_argmax_f32", err_buf, err_buf_len);
-
-        if (!h.psoEmbed || !h.psoRmsNorm || !h.psoFusedRmsQkv || !h.psoOProj || !h.psoGemvQ4 || !h.psoQkRopeKv ||
-            !h.psoGqaAttn || !h.psoGqaSplitKv || !h.psoGqaSplitKvReduce || !h.psoRouterGemv || !h.psoRouterQ8 ||
-            !h.psoMoeGateUp || !h.psoMoeDown || !h.psoArgmaxStage1 || !h.psoArgmax || !h.psoCopyTrace ||
-            !h.psoBatchEmbed || !h.psoBatchRmsNorm || !h.psoBatchFinalRmsNorm || !h.psoBatchGemmQ4 ||
-            !h.psoBatchGemmQ4Sgmm || !h.psoBatchGemmQ4SgmmM8 || !h.psoBatchGemmQ4SgmmM8N16 || !h.psoBatchGemmQ4SgmmM8N8Sk4 || !h.psoBatchQkRopeKv ||
-            !h.psoBatchPrefillAttn || !h.psoBatchPrefillAttnSgmm || !h.psoBatchDecodeSplitKv ||
-            !h.psoBatchDecodeReduce || !h.psoBatchRouterQ8 || !h.psoBatchFusedRmsRouterQ8 || !h.psoBatchRouterQ8Sgmm || !h.psoBatchRouterTopk8 || !h.psoBatchRouteBucket || !h.psoBatchTopk8AndBucket ||
-            !h.psoBatchMoeGateUp || !h.psoBatchMoeGateUpSgmm || !h.psoBatchMoeGateUpSgmmM32 || !h.psoBatchMoeDown || !h.psoBatchMoeDownSgmm || !h.psoBatchMoeDownSgmmM32 ||
-            !h.psoBatchMoeReduce || !h.psoBatchArgmaxStage1 || !h.psoBatchArgmax) {
+        id<MTLComputePipelineState> psos[47];
+        NSString *first_err = nil;
+        for (size_t i = 0; i < 47; ++i) {
+            if (raw_psos[i]) {
+                psos[i] = (__bridge_transfer id<MTLComputePipelineState>)raw_psos[i];
+            } else {
+                psos[i] = nil;
+            }
+            if (raw_errs[i]) {
+                NSString *emsg = (__bridge_transfer NSString *)raw_errs[i];
+                if (!first_err) first_err = emsg;
+            }
+        }
+        if (first_err) {
+            set_err(err_buf, err_buf_len, first_err);
             return NULL;
         }
+
+        h.psoEmbed = psos[0];
+        h.psoRmsNorm = psos[1];
+        h.psoFusedRmsQkv = psos[2];
+        h.psoOProj = psos[3];
+        h.psoGemvQ4 = psos[4];
+        h.psoQkRopeKv = psos[5];
+        h.psoGqaAttn = psos[6];
+        h.psoGqaSplitKv = psos[7];
+        h.psoGqaSplitKvReduce = psos[8];
+        h.psoRouterGemv = psos[9];
+        h.psoRouterQ8 = psos[10];
+        h.psoMoeGateUp = psos[11];
+        h.psoMoeDown = psos[12];
+        h.psoArgmaxStage1 = psos[13];
+        h.psoArgmax = psos[14];
+        h.psoSampleRepPenalty = psos[15];
+        h.psoSampleCollectCands = psos[16];
+        h.psoSampleSelectToken = psos[17];
+        h.psoCopyTrace = psos[18];
+        h.psoBatchEmbed = psos[19];
+        h.psoBatchRmsNorm = psos[20];
+        h.psoBatchFinalRmsNorm = psos[21];
+        h.psoBatchGemmQ4 = psos[22];
+        h.psoBatchGemmQ4Sgmm = psos[23];
+        h.psoBatchGemmQ4SgmmM8 = psos[24];
+        h.psoBatchGemmQ4SgmmM8N16 = psos[25];
+        h.psoBatchGemmQ4SgmmM8N8Sk4 = psos[26];
+        h.psoBatchQkRopeKv = psos[27];
+        h.psoBatchPrefillAttn = psos[28];
+        h.psoBatchPrefillAttnSgmm = psos[29];
+        h.psoBatchDecodeSplitKv = psos[30];
+        h.psoBatchDecodeReduce = psos[31];
+        h.psoBatchRouterQ8 = psos[32];
+        h.psoBatchFusedRmsRouterQ8 = psos[33];
+        h.psoBatchRouterQ8Sgmm = psos[34];
+        h.psoBatchRouterTopk8 = psos[35];
+        h.psoBatchRouteBucket = psos[36];
+        h.psoBatchTopk8AndBucket = psos[37];
+        h.psoBatchMoeGateUp = psos[38];
+        h.psoBatchMoeGateUpSgmm = psos[39];
+        h.psoBatchMoeGateUpSgmmM32 = psos[40];
+        h.psoBatchMoeDown = psos[41];
+        h.psoBatchMoeDownSgmm = psos[42];
+        h.psoBatchMoeDownSgmmM32 = psos[43];
+        h.psoBatchMoeReduce = psos[44];
+        h.psoBatchArgmaxStage1 = psos[45];
+        h.psoBatchArgmax = psos[46];
 
         h.addrs = *addrs;
         h.maxSeqLen = max_seq_len;
         h.rmsEps = rms_eps;
         h.ropeTheta = rope_theta;
 
+        if (launched_gpu_pack) {
+            BOOL ok = [shared_event waitUntilSignaledValue:1 timeoutMS:60000];
+            if (out_gpu_pack_ms) *out_gpu_pack_ms = now_ms() - t_pack_start;
+            [queue removeResidencySet:pack_rs];
+            [pack_rs endResidency];
+            pack_rs = nil;
+            pack_u_buf = nil;
+            for (uint32_t i = 0; i < num_shards; ++i) shard_bufs[i] = nil;
+            if (!ok) {
+                set_err(err_buf, err_buf_len, @"Timed out waiting for GPU weight-packing command buffer");
+                return NULL;
+            }
+            [residency_set requestResidency];
+            [queue addResidencySet:residency_set];
+        } else if (out_gpu_pack_ms) {
+            *out_gpu_pack_ms = 0.0;
+        }
+        if (out_engine_init_ms) *out_engine_init_ms = now_ms() - t_init0;
+
         return (StudioQwen3Engine *)CFBridgingRetain(h);
     }
+}
+
+StudioQwen3Engine *studio_qwen3_engine_create(
+    const uint8_t *metallib_bytes,
+    size_t metallib_len,
+    StudioWeightArena *arena,
+    const Q3ModelAddrs *addrs,
+    uint32_t max_seq_len,
+    float rms_eps,
+    float rope_theta,
+    char *err_buf,
+    size_t err_buf_len)
+{
+    return create_engine_impl(
+        metallib_bytes, metallib_len, arena, addrs,
+        NULL, 0u, NULL, 0u,
+        max_seq_len, rms_eps, rope_theta,
+        NULL, NULL, err_buf, err_buf_len);
+}
+
+StudioQwen3Engine *studio_qwen3_engine_create_and_gpu_pack(
+    const uint8_t *metallib_bytes,
+    size_t metallib_len,
+    StudioWeightArena *arena,
+    const Q3ModelAddrs *addrs,
+    const Q3ShardSlice *shards,
+    uint32_t num_shards,
+    const Q3PackOp *ops,
+    uint32_t num_ops,
+    uint32_t max_seq_len,
+    float rms_eps,
+    float rope_theta,
+    double *out_gpu_pack_ms,
+    double *out_engine_init_ms,
+    char *err_buf,
+    size_t err_buf_len)
+{
+    return create_engine_impl(
+        metallib_bytes, metallib_len, arena, addrs,
+        shards, num_shards, ops, num_ops,
+        max_seq_len, rms_eps, rope_theta,
+        out_gpu_pack_ms, out_engine_init_ms, err_buf, err_buf_len);
 }
 
 void studio_qwen3_engine_destroy(StudioQwen3Engine *engine) {
@@ -638,7 +1048,8 @@ static NSUInteger encode_forward_into_slot(
     bool write_start_ts,
     NSUInteger start_ts_idx,
     bool write_end_ts,
-    NSUInteger end_ts_idx)
+    NSUInteger end_ts_idx,
+    const Q3SampleConfig *sample_cfg)
 {
     id<MTL4CommandAllocator> alloc = (slot == 0u) ? h.allocator : h.allocator1;
     id<MTL4CommandBuffer> cb = (slot == 0u) ? h.commandBuffer : h.commandBuffer1;
@@ -907,21 +1318,86 @@ static NSUInteger encode_forward_into_slot(
             [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:ts_idx++];
         }
 
-        [enc setComputePipelineState:h.psoArgmaxStage1];
-        [h.argTable setAddress:h.logitsBuf.gpuAddress atIndex:0];
-        [h.argTable setAddress:h.argmaxPartialValBuf.gpuAddress atIndex:1];
-        [h.argTable setAddress:h.argmaxPartialIdxBuf.gpuAddress atIndex:2];
-        [h.argTable setAddress:vocab_p_addr atIndex:3];
-        [enc setArgumentTable:h.argTable];
-        [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        barrier_dispatch(enc);
+        if (sample_cfg != NULL && sample_cfg->use_sampling != 0u) {
+            SampleParams sp = {
+                .vocab_size = Q3_VOCAB_SIZE,
+                .temperature = sample_cfg->temperature,
+                .top_p = sample_cfg->top_p,
+                .top_k = sample_cfg->top_k,
+                .rep_penalty = sample_cfg->rep_penalty,
+                .use_gpu_prev_token = (gpu_token_id_addr != 0u) ? 1u : 0u,
+                .rng_seed_lo = (uint32_t)(sample_cfg->rng_seed & 0xFFFFFFFFULL),
+                .rng_seed_hi = (uint32_t)(sample_cfg->rng_seed >> 32)
+            };
+            uint64_t sp_addr = push_uniform(u_ptr, u_gpu, &u_cur, &sp, sizeof(sp));
+            uint64_t prev_tok_addr = (gpu_token_id_addr != 0u) ? gpu_token_id_addr : h.argmaxOutBuf.gpuAddress;
 
-        [enc setComputePipelineState:h.psoArgmax];
-        [h.argTable setAddress:h.argmaxPartialValBuf.gpuAddress atIndex:0];
-        [h.argTable setAddress:h.argmaxPartialIdxBuf.gpuAddress atIndex:1];
-        [h.argTable setAddress:out_argmax_addr atIndex:2];
-        [enc setArgumentTable:h.argTable];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc setComputePipelineState:h.psoSampleRepPenalty];
+            [h.argTable setAddress:h.logitsBuf.gpuAddress atIndex:0];
+            [h.argTable setAddress:h.recentRingBuf.gpuAddress atIndex:1];
+            [h.argTable setAddress:prev_tok_addr atIndex:2];
+            [h.argTable setAddress:h.sampleCandCntBuf.gpuAddress atIndex:3];
+            [h.argTable setAddress:sp_addr atIndex:4];
+            [enc setArgumentTable:h.argTable];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            barrier_dispatch(enc);
+
+            [enc setComputePipelineState:h.psoArgmaxStage1];
+            [h.argTable setAddress:h.logitsBuf.gpuAddress atIndex:0];
+            [h.argTable setAddress:h.argmaxPartialValBuf.gpuAddress atIndex:1];
+            [h.argTable setAddress:h.argmaxPartialIdxBuf.gpuAddress atIndex:2];
+            [h.argTable setAddress:vocab_p_addr atIndex:3];
+            [enc setArgumentTable:h.argTable];
+            [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            barrier_dispatch(enc);
+
+            if (sample_cfg->temperature <= 1e-6f) {
+                [enc setComputePipelineState:h.psoArgmax];
+                [h.argTable setAddress:h.argmaxPartialValBuf.gpuAddress atIndex:0];
+                [h.argTable setAddress:h.argmaxPartialIdxBuf.gpuAddress atIndex:1];
+                [h.argTable setAddress:out_argmax_addr atIndex:2];
+                [enc setArgumentTable:h.argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            } else {
+                [enc setComputePipelineState:h.psoSampleCollectCands];
+                [h.argTable setAddress:h.logitsBuf.gpuAddress atIndex:0];
+                [h.argTable setAddress:h.argmaxPartialValBuf.gpuAddress atIndex:1];
+                [h.argTable setAddress:h.sampleCandIdxBuf.gpuAddress atIndex:2];
+                [h.argTable setAddress:h.sampleCandValBuf.gpuAddress atIndex:3];
+                [h.argTable setAddress:h.sampleCandCntBuf.gpuAddress atIndex:4];
+                [h.argTable setAddress:sp_addr atIndex:5];
+                [enc setArgumentTable:h.argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                barrier_dispatch(enc);
+
+                [enc setComputePipelineState:h.psoSampleSelectToken];
+                [h.argTable setAddress:h.argmaxPartialValBuf.gpuAddress atIndex:0];
+                [h.argTable setAddress:h.argmaxPartialIdxBuf.gpuAddress atIndex:1];
+                [h.argTable setAddress:h.sampleCandIdxBuf.gpuAddress atIndex:2];
+                [h.argTable setAddress:h.sampleCandValBuf.gpuAddress atIndex:3];
+                [h.argTable setAddress:h.sampleCandCntBuf.gpuAddress atIndex:4];
+                [h.argTable setAddress:out_argmax_addr atIndex:5];
+                [h.argTable setAddress:sp_addr atIndex:6];
+                [enc setArgumentTable:h.argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+        } else {
+            [enc setComputePipelineState:h.psoArgmaxStage1];
+            [h.argTable setAddress:h.logitsBuf.gpuAddress atIndex:0];
+            [h.argTable setAddress:h.argmaxPartialValBuf.gpuAddress atIndex:1];
+            [h.argTable setAddress:h.argmaxPartialIdxBuf.gpuAddress atIndex:2];
+            [h.argTable setAddress:vocab_p_addr atIndex:3];
+            [enc setArgumentTable:h.argTable];
+            [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            barrier_dispatch(enc);
+
+            [enc setComputePipelineState:h.psoArgmax];
+            [h.argTable setAddress:h.argmaxPartialValBuf.gpuAddress atIndex:0];
+            [h.argTable setAddress:h.argmaxPartialIdxBuf.gpuAddress atIndex:1];
+            [h.argTable setAddress:out_argmax_addr atIndex:2];
+            [enc setArgumentTable:h.argTable];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
     }
 
     if (write_end_ts) {
@@ -979,7 +1455,7 @@ static int run_forward_impl(
         NSUInteger ts_idx = encode_forward_into_slot(
             h, 0u, token_id, 0u, h.argmaxOutBuf.gpuAddress, pt_addr, pos,
             compute_logits, capture_trace, enable_profile,
-            true, 0u, true, 1u);
+            true, 0u, true, 1u, NULL);
 
         double gpu_ms = 0.0;
         id<MTL4CommandBuffer> cbs[1] = { h.commandBuffer };
@@ -1117,7 +1593,7 @@ int studio_qwen3_decode_pipelined(
         encode_forward_into_slot(
             h, 0u, first_token_id, 0u, argmax_bufs[0].gpuAddress, id_pt_addr, start_pos,
             true, false, false,
-            true, 0u, (num_steps == 1u), 1u);
+            true, 0u, (num_steps == 1u), 1u, NULL);
 
         id<MTL4CommandBuffer> cb0[1] = { cbs[0] };
         [h.queue commit:cb0 count:1];
@@ -1135,7 +1611,7 @@ int studio_qwen3_decode_pipelined(
                 h, cur_slot, 0u, argmax_bufs[prev_slot].gpuAddress, argmax_bufs[cur_slot].gpuAddress,
                 id_pt_addr, start_pos + k,
                 true, false, false,
-                false, 0u, is_last, 1u);
+                false, 0u, is_last, 1u, NULL);
 
             id<MTL4CommandBuffer> cb_cur[1] = { cbs[cur_slot] };
             [h.queue commit:cb_cur count:1];
@@ -1178,7 +1654,32 @@ int studio_qwen3_decode_pipelined(
     }
 }
 
-int studio_qwen3_submit_token_paged_async(
+int studio_qwen3_set_recent_tokens(
+    StudioQwen3Engine *engine,
+    const uint32_t *tokens,
+    uint32_t count,
+    char *err_buf,
+    size_t err_buf_len)
+{
+    if (!engine) {
+        set_err(err_buf, err_buf_len, @"Invalid engine to studio_qwen3_set_recent_tokens");
+        return -1;
+    }
+    @autoreleasepool {
+        StudioQwen3Holder *h = (__bridge StudioQwen3Holder *)engine;
+        uint32_t *ring = (uint32_t *)h.recentRingBuf.contents;
+        uint32_t n = (tokens && count > 0u) ? (count > 64u ? 64u : count) : 0u;
+        const uint32_t *src = (tokens && count > n) ? (tokens + (count - n)) : tokens;
+        ring[0] = n;
+        ring[1] = 0u;
+        if (n > 0u) {
+            memcpy(&ring[2], src, (size_t)n * sizeof(uint32_t));
+        }
+        return 0;
+    }
+}
+
+int studio_qwen3_submit_token_paged_sampled_async(
     StudioQwen3Engine *engine,
     uint32_t slot,
     bool use_gpu_prev_token,
@@ -1186,12 +1687,13 @@ int studio_qwen3_submit_token_paged_async(
     uint32_t pos,
     const uint32_t *page_table,
     uint32_t page_table_len,
+    const Q3SampleConfig *sample_cfg,
     uint64_t *out_event_val,
     char *err_buf,
     size_t err_buf_len)
 {
     if (!engine || !page_table || page_table_len == 0u || !out_event_val) {
-        set_err(err_buf, err_buf_len, @"Invalid arguments to studio_qwen3_submit_token_paged_async");
+        set_err(err_buf, err_buf_len, @"Invalid arguments to studio_qwen3_submit_token_paged_sampled_async");
         return -1;
     }
     @autoreleasepool {
@@ -1218,7 +1720,7 @@ int studio_qwen3_submit_token_paged_async(
             h, cur_slot, cpu_token_id, gpu_tok_addr, argmax_bufs[cur_slot].gpuAddress,
             pt_buf.gpuAddress, pos,
             true, false, false,
-            false, 0u, false, 0u);
+            false, 0u, false, 0u, sample_cfg);
 
         id<MTL4CommandBuffer> cb_cur[1] = { cbs[cur_slot] };
         [h.queue commit:cb_cur count:1];
@@ -1228,6 +1730,23 @@ int studio_qwen3_submit_token_paged_async(
         *out_event_val = ev;
         return 0;
     }
+}
+
+int studio_qwen3_submit_token_paged_async(
+    StudioQwen3Engine *engine,
+    uint32_t slot,
+    bool use_gpu_prev_token,
+    uint32_t cpu_token_id,
+    uint32_t pos,
+    const uint32_t *page_table,
+    uint32_t page_table_len,
+    uint64_t *out_event_val,
+    char *err_buf,
+    size_t err_buf_len)
+{
+    return studio_qwen3_submit_token_paged_sampled_async(
+        engine, slot, use_gpu_prev_token, cpu_token_id, pos,
+        page_table, page_table_len, NULL, out_event_val, err_buf, err_buf_len);
 }
 
 int studio_qwen3_wait_token_paged(
@@ -1293,163 +1812,147 @@ int studio_qwen3_profile_token(
     return run_forward_impl(engine, token_id, pos, NULL, 0u, true, false, true, NULL, out_profile, err_buf, err_buf_len);
 }
 
-static int run_batch_impl(
-    StudioQwen3Engine *engine,
+static NSUInteger encode_batch_into_slot(
+    StudioQwen3Holder *h,
+    uint32_t slot,
     const Q3BatchDesc *desc,
+    uint32_t max_pos,
+    bool use_gpu_prev_tokens,
     bool enable_profile,
-    Q3BatchOutput *out_batch,
-    Q3StageProfile *out_profile,
-    char *err_buf,
-    size_t err_buf_len)
+    bool write_timestamps)
 {
-    if (!engine || !desc || (!out_batch && !out_profile) || desc->batch_size == 0u || desc->batch_size > Q3_MAX_BATCH_TOKENS ||
-        desc->num_seqs == 0u || desc->num_seqs > Q3_MAX_BATCH_SEQS ||
-        desc->num_logit_tokens > Q3_MAX_BATCH_SEQS ||
-        !desc->token_ids || !desc->positions || !desc->seq_ids || !desc->seq_page_tables) {
-        set_err(err_buf, err_buf_len, @"Invalid arguments to studio_qwen3_forward_batch");
-        return -1;
+    uint32_t cur_slot = slot & 1u;
+    uint32_t B = desc->batch_size;
+    uint32_t num_seqs = desc->num_seqs;
+    uint32_t num_logits = desc->num_logit_tokens;
+    uint32_t max_blocks = h.maxSeqLen / Q3_KV_BLOCK_SIZE;
+
+    id<MTL4CommandAllocator> alloc = (cur_slot == 0u) ? h.allocator : h.allocator1;
+    id<MTL4CommandBuffer> cb = (cur_slot == 0u) ? h.commandBuffer : h.commandBuffer1;
+    id<MTLBuffer> u_buf = (cur_slot == 0u) ? h.uniformBuf : h.uniformBuf1;
+    id<MTLBuffer> tok_buf = (cur_slot == 0u) ? h.batchTokenIdsBuf : h.batchTokenIdsBuf1;
+    id<MTLBuffer> pos_buf = (cur_slot == 0u) ? h.batchPositionsBuf : h.batchPositionsBuf1;
+    id<MTLBuffer> seq_buf = (cur_slot == 0u) ? h.batchSeqIdsBuf : h.batchSeqIdsBuf1;
+    id<MTLBuffer> lidx_buf = (cur_slot == 0u) ? h.batchLogitIndicesBuf : h.batchLogitIndicesBuf1;
+    id<MTLBuffer> pt_buf = (cur_slot == 0u) ? h.batchSeqPageTablesBuf : h.batchSeqPageTablesBuf1;
+    id<MTLBuffer> aout_buf = (cur_slot == 0u) ? h.batchArgmaxOutBuf : h.batchArgmaxOutBuf1;
+    id<MTLBuffer> prev_aout_buf = (cur_slot == 0u) ? h.batchArgmaxOutBuf1 : h.batchArgmaxOutBuf;
+
+    if (!use_gpu_prev_tokens) {
+        memcpy(tok_buf.contents, desc->token_ids, (size_t)B * sizeof(uint32_t));
     }
-    @autoreleasepool {
-        StudioQwen3Holder *h = (__bridge StudioQwen3Holder *)engine;
-        uint32_t B = desc->batch_size;
-        uint32_t num_seqs = desc->num_seqs;
-        uint32_t num_logits = desc->num_logit_tokens;
-        uint32_t max_blocks = h.maxSeqLen / Q3_KV_BLOCK_SIZE;
+    memcpy(pos_buf.contents, desc->positions, (size_t)B * sizeof(uint32_t));
+    memcpy(seq_buf.contents, desc->seq_ids, (size_t)B * sizeof(uint32_t));
+    if (num_logits > 0u && desc->logit_indices) {
+        memcpy(lidx_buf.contents, desc->logit_indices, (size_t)num_logits * sizeof(uint32_t));
+    }
+    uint32_t *dst_pt = (uint32_t *)pt_buf.contents;
+    for (uint32_t s = 0; s < num_seqs; ++s) {
+        memcpy(dst_pt + (size_t)s * (size_t)max_blocks,
+               desc->seq_page_tables + (size_t)s * (size_t)desc->page_table_stride,
+               (size_t)desc->page_table_stride * sizeof(uint32_t));
+    }
 
-        if (desc->page_table_stride == 0u || desc->page_table_stride > max_blocks) {
-            set_err(err_buf, err_buf_len, @"Invalid page_table_stride in studio_qwen3_forward_batch");
-            return -1;
-        }
-
-        uint32_t max_pos = 0u;
-        for (uint32_t b = 0; b < B; ++b) {
-            if (desc->positions[b] >= h.maxSeqLen) {
-                set_err(err_buf, err_buf_len, @"Batch position exceeds engine max_seq_len");
-                return -1;
-            }
-            if (desc->seq_ids[b] >= num_seqs) {
-                set_err(err_buf, err_buf_len, @"Batch seq_id out of range");
-                return -1;
-            }
-            if (desc->positions[b] > max_pos) max_pos = desc->positions[b];
-        }
-
-        memcpy(h.batchTokenIdsBuf.contents, desc->token_ids, (size_t)B * sizeof(uint32_t));
-        memcpy(h.batchPositionsBuf.contents, desc->positions, (size_t)B * sizeof(uint32_t));
-        memcpy(h.batchSeqIdsBuf.contents, desc->seq_ids, (size_t)B * sizeof(uint32_t));
-        if (num_logits > 0u && desc->logit_indices) {
-            memcpy(h.batchLogitIndicesBuf.contents, desc->logit_indices, (size_t)num_logits * sizeof(uint32_t));
-        }
-        uint32_t *dst_pt = (uint32_t *)h.batchSeqPageTablesBuf.contents;
-        for (uint32_t s = 0; s < num_seqs; ++s) {
-            memcpy(dst_pt + (size_t)s * (size_t)max_blocks,
-                   desc->seq_page_tables + (size_t)s * (size_t)desc->page_table_stride,
-                   (size_t)desc->page_table_stride * sizeof(uint32_t));
-        }
-
-        float inv_freq[64];
-        float log2_theta = log2f(h.ropeTheta);
-        for (uint32_t i = 0; i < 64u; ++i) {
-            inv_freq[i] = exp2f((-2.0f * (float)i * (1.0f / 128.0f)) * log2_theta);
-        }
-        float *rope_dst = (float *)h.batchRopeCsBuf.contents;
-        for (uint32_t b = 0; b < B; ++b) {
-            float pos_f = (float)desc->positions[b];
-            float *row = rope_dst + (size_t)b * 128u;
-            for (uint32_t i = 0; i < 64u; ++i) {
-                float angle = pos_f * inv_freq[i];
-                row[i * 2u + 0u] = cosf(angle);
-                row[i * 2u + 1u] = sinf(angle);
-            }
-        }
-
+    if (write_timestamps) {
         const NSUInteger total_ts = enable_profile ? (2u + Q3_NUM_LAYERS * 9u + 3u) : 2u;
         [h.counterHeap invalidateCounterRange:NSMakeRange(0, total_ts)];
-        [h.allocator reset];
+    }
+    [alloc reset];
 
-        uint8_t *u_ptr = (uint8_t *)h.uniformBuf.contents;
-        uint64_t u_gpu = h.uniformBuf.gpuAddress;
-        size_t u_cur = 0;
+    uint8_t *u_ptr = (uint8_t *)u_buf.contents;
+    uint64_t u_gpu = u_buf.gpuAddress;
+    size_t u_cur = 0;
 
-        RmsNormParams rms_p = { .dim = Q3_HIDDEN_DIM, .eps = h.rmsEps };
-        uint64_t rms_p_addr = push_uniform(u_ptr, u_gpu, &u_cur, &rms_p, sizeof(rms_p));
+    RmsNormParams rms_p = { .dim = Q3_HIDDEN_DIM, .eps = h.rmsEps };
+    uint64_t rms_p_addr = push_uniform(u_ptr, u_gpu, &u_cur, &rms_p, sizeof(rms_p));
 
-        BatchGemmQ4Params qkv_gemm_p = { .out_rows = 5120u, .in_cols = 2048u, .batch_size = B, .add_residual = 0u, .y_stride = 5120u };
-        uint64_t qkv_gemm_p_addr = push_uniform(u_ptr, u_gpu, &u_cur, &qkv_gemm_p, sizeof(qkv_gemm_p));
+    BatchGemmQ4Params qkv_gemm_p = { .out_rows = 5120u, .in_cols = 2048u, .batch_size = B, .add_residual = 0u, .y_stride = 5120u };
+    uint64_t qkv_gemm_p_addr = push_uniform(u_ptr, u_gpu, &u_cur, &qkv_gemm_p, sizeof(qkv_gemm_p));
 
-        BatchGemmQ4Params o_gemm_p = { .out_rows = 2048u, .in_cols = 4096u, .batch_size = B, .add_residual = 1u, .y_stride = 2048u };
-        uint64_t o_gemm_p_addr = push_uniform(u_ptr, u_gpu, &u_cur, &o_gemm_p, sizeof(o_gemm_p));
+    BatchGemmQ4Params o_gemm_p = { .out_rows = 2048u, .in_cols = 4096u, .batch_size = B, .add_residual = 1u, .y_stride = 2048u };
+    uint64_t o_gemm_p_addr = push_uniform(u_ptr, u_gpu, &u_cur, &o_gemm_p, sizeof(o_gemm_p));
 
-        uint64_t b_size_addr = push_uniform(u_ptr, u_gpu, &u_cur, &B, sizeof(B));
-        uint32_t vocab_sz = Q3_VOCAB_SIZE;
-        uint64_t vocab_p_addr = push_uniform(u_ptr, u_gpu, &u_cur, &vocab_sz, sizeof(vocab_sz));
+    uint64_t b_size_addr = push_uniform(u_ptr, u_gpu, &u_cur, &B, sizeof(B));
+    uint32_t vocab_sz = Q3_VOCAB_SIZE;
+    uint64_t vocab_p_addr = push_uniform(u_ptr, u_gpu, &u_cur, &vocab_sz, sizeof(vocab_sz));
 
-        uint32_t b_tiles4 = (B + 3u) / 4u;
-        uint32_t b_tiles8 = (B + 7u) / 8u;
-        uint32_t b_tiles32 = (B + 31u) / 32u;
-        uint32_t max_active_experts = (B * 8u < 128u) ? (B * 8u) : 128u;
-        uint32_t max_moe_tiles32 = 128u + (B * 8u) / 32u;
-        if (max_moe_tiles32 > B * 8u) max_moe_tiles32 = B * 8u;
-        bool use_sgmm_linear = (B > 8u);
-        bool use_sgmm_moe = (B >= 16u);
-        bool use_sgmm_moe_m32 = (B >= 128u);
-        uint32_t num_splits = (max_pos + 128u) / 128u;
-        if (num_splits < 1u) num_splits = 1u;
-        if (num_splits > 30u) num_splits = 30u;
-        uint32_t prefill_splits = (B <= 32u && max_pos >= 512u) ? ((max_pos + 1023u) / 1024u) : 1u;
+    uint32_t b_tiles4 = (B + 3u) / 4u;
+    uint32_t b_tiles8 = (B + 7u) / 8u;
+    uint32_t b_tiles32 = (B + 31u) / 32u;
+    uint32_t max_active_experts = (B * 8u < 128u) ? (B * 8u) : 128u;
+    uint32_t max_moe_tiles32 = 128u + (B * 8u) / 32u;
+    if (max_moe_tiles32 > B * 8u) max_moe_tiles32 = B * 8u;
+    bool use_sgmm_linear = (B > 8u);
+    bool use_sgmm_moe = (B >= 16u);
+    bool use_sgmm_moe_m32 = (B >= 128u);
+    uint32_t num_splits = (max_pos + 128u) / 128u;
+    if (num_splits < 1u) num_splits = 1u;
+    if (num_splits > 30u) num_splits = 30u;
+    uint32_t prefill_splits = 1u;
+    if (desc->is_single_seq_prefill && B <= 64u && max_pos >= 512u) {
+        prefill_splits = (max_pos + 511u) / 512u;
+        if (prefill_splits < 1u) prefill_splits = 1u;
         if (prefill_splits > 32u) prefill_splits = 32u;
-        float attn_scale = 1.0f / sqrtf(128.0f);
+    }
+    float attn_scale = 1.0f / sqrtf(128.0f);
 
-        // Compute common leading shared-prefix full KV blocks per 4-stream decode group (O(blocks), <1us)
-        uint32_t shared_blk_groups[4] = { 0u, 0u, 0u, 0u };
-        if (!desc->is_single_seq_prefill) {
-            uint32_t num_grps = (B + 3u) / 4u;
-            for (uint32_t g = 0u; g < num_grps && g < 4u; ++g) {
-                uint32_t b0 = g * 4u;
-                uint32_t n_seq = (B - b0 < 4u) ? (B - b0) : 4u;
-                uint32_t min_full = (desc->positions[b0] + 1u) >> 4;
-                for (uint32_t s = 1u; s < n_seq; ++s) {
-                    uint32_t fb = (desc->positions[b0 + s] + 1u) >> 4;
-                    if (fb < min_full) min_full = fb;
-                }
-                const uint32_t *pt0 = desc->seq_page_tables + (size_t)desc->seq_ids[b0] * (size_t)desc->page_table_stride;
-                uint32_t sb = 0u;
-                for (; sb < min_full; ++sb) {
-                    uint32_t p0 = pt0[sb];
-                    bool match = true;
-                    for (uint32_t s = 1u; s < n_seq; ++s) {
-                        const uint32_t *pts = desc->seq_page_tables + (size_t)desc->seq_ids[b0 + s] * (size_t)desc->page_table_stride;
-                        if (pts[sb] != p0) { match = false; break; }
-                    }
-                    if (!match) break;
-                }
-                shared_blk_groups[g] = sb;
+    // Compute common leading shared-prefix full KV blocks per 4-stream decode group (O(blocks), <1us)
+    uint32_t shared_blk_groups[4] = { 0u, 0u, 0u, 0u };
+    if (!desc->is_single_seq_prefill) {
+        uint32_t num_grps = (B + 3u) / 4u;
+        for (uint32_t g = 0u; g < num_grps && g < 4u; ++g) {
+            uint32_t b0 = g * 4u;
+            uint32_t n_seq = (B - b0 < 4u) ? (B - b0) : 4u;
+            uint32_t min_full = (desc->positions[b0] + 1u) >> 4;
+            for (uint32_t s = 1u; s < n_seq; ++s) {
+                uint32_t fb = (desc->positions[b0 + s] + 1u) >> 4;
+                if (fb < min_full) min_full = fb;
             }
+            const uint32_t *pt0 = desc->seq_page_tables + (size_t)desc->seq_ids[b0] * (size_t)desc->page_table_stride;
+            uint32_t sb = 0u;
+            for (; sb < min_full; ++sb) {
+                uint32_t p0 = pt0[sb];
+                bool match = true;
+                for (uint32_t s = 1u; s < n_seq; ++s) {
+                    const uint32_t *pts = desc->seq_page_tables + (size_t)desc->seq_ids[b0 + s] * (size_t)desc->page_table_stride;
+                    if (pts[sb] != p0) { match = false; break; }
+                }
+                if (!match) break;
+            }
+            shared_blk_groups[g] = sb;
         }
+    }
 
-        Q3ModelAddrs addrs = h.addrs;
-        uint64_t bh_addr = h.batchHBuf.gpuAddress;
-        uint64_t bhn_addr = h.batchHNormBuf.gpuAddress;
-        uint64_t bqkv_addr = h.batchQkvBuf.gpuAddress;
-        uint64_t battn_addr = h.batchAttnOutBuf.gpuAddress;
-        uint64_t k_cache_addr = h.kCacheBuf.gpuAddress;
-        uint64_t v_cache_addr = h.vCacheBuf.gpuAddress;
+    Q3ModelAddrs addrs = h.addrs;
+    uint64_t bh_addr = h.batchHBuf.gpuAddress;
+    uint64_t bhn_addr = h.batchHNormBuf.gpuAddress;
+    uint64_t bqkv_addr = h.batchQkvBuf.gpuAddress;
+    uint64_t battn_addr = h.batchAttnOutBuf.gpuAddress;
+    uint64_t k_cache_addr = h.kCacheBuf.gpuAddress;
+    uint64_t v_cache_addr = h.vCacheBuf.gpuAddress;
+    uint64_t tok_in_addr = use_gpu_prev_tokens ? prev_aout_buf.gpuAddress : tok_buf.gpuAddress;
 
-        NSUInteger ts_idx = 0;
-        double t0 = now_ms();
-        [h.commandBuffer beginCommandBufferWithAllocator:h.allocator];
-        id<MTL4ComputeCommandEncoder> enc = [h.commandBuffer computeCommandEncoder];
+    NSUInteger ts_idx = 0;
+    [cb beginCommandBufferWithAllocator:alloc];
+    id<MTL4ComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (use_gpu_prev_tokens) {
+        [enc barrierAfterQueueStages:MTLStageDispatch
+                        beforeStages:MTLStageDispatch
+                   visibilityOptions:MTL4VisibilityOptionDevice];
+    }
+    if (write_timestamps) {
         [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:ts_idx++];
+    }
 
-        #define PROF_TS() do { if (enable_profile) { [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:ts_idx++]; } } while (0)
+    #define PROF_TS() do { if (enable_profile) { [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:ts_idx++]; } } while (0)
 
-        // 1. Batched Embedding
-        [enc setComputePipelineState:h.psoBatchEmbed];
-        [h.argTable setAddress:addrs.embed_tokens.weight atIndex:0];
-        [h.argTable setAddress:addrs.embed_tokens.scales atIndex:1];
-        [h.argTable setAddress:addrs.embed_tokens.biases atIndex:2];
-        [h.argTable setAddress:h.batchTokenIdsBuf.gpuAddress atIndex:3];
-        [h.argTable setAddress:bh_addr atIndex:4];
+    // 1. Batched Embedding
+    [enc setComputePipelineState:h.psoBatchEmbed];
+    [h.argTable setAddress:addrs.embed_tokens.weight atIndex:0];
+    [h.argTable setAddress:addrs.embed_tokens.scales atIndex:1];
+    [h.argTable setAddress:addrs.embed_tokens.biases atIndex:2];
+    [h.argTable setAddress:tok_in_addr atIndex:3];
+    [h.argTable setAddress:bh_addr atIndex:4];
         [enc setArgumentTable:h.argTable];
         [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         barrier_dispatch(enc);
@@ -1507,10 +2010,10 @@ static int run_batch_impl(
             [h.argTable setAddress:bqkv_addr atIndex:0];
             [h.argTable setAddress:L->q_norm atIndex:1];
             [h.argTable setAddress:L->k_norm atIndex:2];
-            [h.argTable setAddress:h.batchRopeCsBuf.gpuAddress atIndex:3];
-            [h.argTable setAddress:h.batchPositionsBuf.gpuAddress atIndex:4];
-            [h.argTable setAddress:h.batchSeqIdsBuf.gpuAddress atIndex:5];
-            [h.argTable setAddress:h.batchSeqPageTablesBuf.gpuAddress atIndex:6];
+            [h.argTable setAddress:h.ropeInvFreqBuf.gpuAddress atIndex:3];
+            [h.argTable setAddress:pos_buf.gpuAddress atIndex:4];
+            [h.argTable setAddress:seq_buf.gpuAddress atIndex:5];
+            [h.argTable setAddress:pt_buf.gpuAddress atIndex:6];
             [h.argTable setAddress:k_cache_addr atIndex:7];
             [h.argTable setAddress:v_cache_addr atIndex:8];
             [h.argTable setAddress:qk_p_addr atIndex:9];
@@ -1519,7 +2022,7 @@ static int run_batch_impl(
             barrier_dispatch(enc);
             PROF_TS();
 
-            // 2d. Batched Paged FlashAttention (GQA-grouped 4-tok tiled prefill + optional Split-KV vs multi-seq decode)
+            // 2d. Batched Paged FlashAttention (4-tok/TG 128T bank-conflict-free BK=48 prefill vs multi-seq decode)
             uint32_t active_splits = (desc->is_single_seq_prefill && B >= 2u) ? prefill_splits : num_splits;
             BatchAttnParams attn_p = {
                 .layer_idx = l,
@@ -1534,8 +2037,8 @@ static int run_batch_impl(
             if (desc->is_single_seq_prefill && B >= 2u) {
                 [enc setComputePipelineState:h.psoBatchPrefillAttnSgmm];
                 [h.argTable setAddress:bqkv_addr atIndex:0];
-                [h.argTable setAddress:h.batchPositionsBuf.gpuAddress atIndex:1];
-                [h.argTable setAddress:h.batchSeqPageTablesBuf.gpuAddress atIndex:2];
+                [h.argTable setAddress:pos_buf.gpuAddress atIndex:1];
+                [h.argTable setAddress:pt_buf.gpuAddress atIndex:2];
                 [h.argTable setAddress:k_cache_addr atIndex:3];
                 [h.argTable setAddress:v_cache_addr atIndex:4];
                 [h.argTable setAddress:battn_addr atIndex:5];
@@ -1561,9 +2064,9 @@ static int run_batch_impl(
             } else {
                 [enc setComputePipelineState:h.psoBatchDecodeSplitKv];
                 [h.argTable setAddress:bqkv_addr atIndex:0];
-                [h.argTable setAddress:h.batchPositionsBuf.gpuAddress atIndex:1];
-                [h.argTable setAddress:h.batchSeqIdsBuf.gpuAddress atIndex:2];
-                [h.argTable setAddress:h.batchSeqPageTablesBuf.gpuAddress atIndex:3];
+                [h.argTable setAddress:pos_buf.gpuAddress atIndex:1];
+                [h.argTable setAddress:seq_buf.gpuAddress atIndex:2];
+                [h.argTable setAddress:pt_buf.gpuAddress atIndex:3];
                 [h.argTable setAddress:k_cache_addr atIndex:4];
                 [h.argTable setAddress:v_cache_addr atIndex:5];
                 [h.argTable setAddress:h.batchSplitMBuf.gpuAddress atIndex:6];
@@ -1800,7 +2303,7 @@ static int run_batch_impl(
             [enc setComputePipelineState:h.psoBatchFinalRmsNorm];
             [h.argTable setAddress:bh_addr atIndex:0];
             [h.argTable setAddress:addrs.final_norm atIndex:1];
-            [h.argTable setAddress:h.batchLogitIndicesBuf.gpuAddress atIndex:2];
+            [h.argTable setAddress:lidx_buf.gpuAddress atIndex:2];
             [h.argTable setAddress:bhn_addr atIndex:3];
             [h.argTable setAddress:rms_p_addr atIndex:4];
             [enc setArgumentTable:h.argTable];
@@ -1828,6 +2331,17 @@ static int run_batch_impl(
                 [h.argTable setAddress:lm_gp_addr atIndex:4];
                 [enc setArgumentTable:h.argTable];
                 [enc dispatchThreadgroups:MTLSizeMake(lm_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (num_logits > 8u) {
+                uint32_t lm_tiles32 = (num_logits + 31u) / 32u;
+                uint32_t lm_tgs = (Q3_VOCAB_SIZE + 31u) / 32u;
+                [enc setComputePipelineState:h.psoBatchGemmQ4Sgmm];
+                [h.argTable setAddress:addrs.lm_head.weight atIndex:0];
+                [h.argTable setAddress:addrs.lm_head.scales atIndex:1];
+                [h.argTable setAddress:bhn_addr atIndex:2];
+                [h.argTable setAddress:h.batchLogitsBuf.gpuAddress atIndex:3];
+                [h.argTable setAddress:lm_p_addr atIndex:4];
+                [enc setArgumentTable:h.argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(lm_tgs, lm_tiles32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 uint32_t lm_tiles8 = (num_logits + 7u) / 8u;
                 uint32_t lm_tgs = (Q3_VOCAB_SIZE + 31u) / 32u;
@@ -1855,17 +2369,79 @@ static int run_batch_impl(
             [enc setComputePipelineState:h.psoBatchArgmax];
             [h.argTable setAddress:h.batchArgmaxPvBuf.gpuAddress atIndex:0];
             [h.argTable setAddress:h.batchArgmaxPiBuf.gpuAddress atIndex:1];
-            [h.argTable setAddress:h.batchArgmaxOutBuf.gpuAddress atIndex:2];
+            [h.argTable setAddress:aout_buf.gpuAddress atIndex:2];
             [enc setArgumentTable:h.argTable];
             [enc dispatchThreadgroups:MTLSizeMake(1, num_logits, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         }
 
-        if (!enable_profile || num_logits > 0u) {
+        if (write_timestamps && (!enable_profile || num_logits > 0u)) {
             [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:ts_idx++];
         }
         #undef PROF_TS
         [enc endEncoding];
-        [h.commandBuffer endCommandBuffer];
+        [cb endCommandBuffer];
+        return ts_idx;
+}
+
+static int validate_batch_desc(
+    StudioQwen3Holder *h,
+    const Q3BatchDesc *desc,
+    bool require_token_ids,
+    uint32_t *out_max_pos,
+    char *err_buf,
+    size_t err_buf_len)
+{
+    if (!desc || desc->batch_size == 0u || desc->batch_size > Q3_MAX_BATCH_TOKENS ||
+        desc->num_seqs == 0u || desc->num_seqs > Q3_MAX_BATCH_SEQS ||
+        desc->num_logit_tokens > Q3_MAX_LOGIT_TOKENS ||
+        (require_token_ids && !desc->token_ids) || !desc->positions || !desc->seq_ids || !desc->seq_page_tables) {
+        set_err(err_buf, err_buf_len, @"Invalid arguments to Qwen3 batched pass");
+        return -1;
+    }
+    uint32_t max_blocks = h.maxSeqLen / Q3_KV_BLOCK_SIZE;
+    if (desc->page_table_stride == 0u || desc->page_table_stride > max_blocks) {
+        set_err(err_buf, err_buf_len, @"Invalid page_table_stride in Qwen3 batched pass");
+        return -1;
+    }
+    uint32_t max_pos = 0u;
+    for (uint32_t b = 0; b < desc->batch_size; ++b) {
+        if (desc->positions[b] >= h.maxSeqLen) {
+            set_err(err_buf, err_buf_len, @"Batch position exceeds engine max_seq_len");
+            return -1;
+        }
+        if (desc->seq_ids[b] >= desc->num_seqs) {
+            set_err(err_buf, err_buf_len, @"Batch seq_id out of range");
+            return -1;
+        }
+        if (desc->positions[b] > max_pos) max_pos = desc->positions[b];
+    }
+    *out_max_pos = max_pos;
+    return 0;
+}
+
+static int run_batch_impl(
+    StudioQwen3Engine *engine,
+    const Q3BatchDesc *desc,
+    bool enable_profile,
+    Q3BatchOutput *out_batch,
+    Q3StageProfile *out_profile,
+    char *err_buf,
+    size_t err_buf_len)
+{
+    if (!engine || (!out_batch && !out_profile)) {
+        set_err(err_buf, err_buf_len, @"Invalid arguments to studio_qwen3_forward_batch");
+        return -1;
+    }
+    @autoreleasepool {
+        StudioQwen3Holder *h = (__bridge StudioQwen3Holder *)engine;
+        uint32_t max_pos = 0u;
+        if (validate_batch_desc(h, desc, true, &max_pos, err_buf, err_buf_len) != 0) {
+            return -1;
+        }
+        uint32_t num_logits = desc->num_logit_tokens;
+
+        double t0 = now_ms();
+        NSUInteger ts_idx = encode_batch_into_slot(h, 0u, desc, max_pos, false, enable_profile, true);
 
         id<MTL4CommandBuffer> cbs[1] = { h.commandBuffer };
         [h.queue commit:cbs count:1];
@@ -1954,6 +2530,67 @@ int studio_qwen3_profile_batch(
     size_t err_buf_len)
 {
     return run_batch_impl(engine, desc, true, NULL, out_profile, err_buf, err_buf_len);
+}
+
+int studio_qwen3_submit_decode_batch_async(
+    StudioQwen3Engine *engine,
+    uint32_t slot,
+    bool use_gpu_prev_tokens,
+    const Q3BatchDesc *desc,
+    uint64_t *out_event_val,
+    char *err_buf,
+    size_t err_buf_len)
+{
+    if (!engine || !out_event_val) {
+        set_err(err_buf, err_buf_len, @"Invalid arguments to studio_qwen3_submit_decode_batch_async");
+        return -1;
+    }
+    @autoreleasepool {
+        StudioQwen3Holder *h = (__bridge StudioQwen3Holder *)engine;
+        uint32_t max_pos = 0u;
+        if (validate_batch_desc(h, desc, !use_gpu_prev_tokens, &max_pos, err_buf, err_buf_len) != 0) {
+            return -1;
+        }
+        uint32_t cur_slot = slot & 1u;
+        encode_batch_into_slot(h, cur_slot, desc, max_pos, use_gpu_prev_tokens, false, false);
+
+        id<MTL4CommandBuffer> cb = (cur_slot == 0u) ? h.commandBuffer : h.commandBuffer1;
+        id<MTL4CommandBuffer> cbs[1] = { cb };
+        [h.queue commit:cbs count:1];
+        h.nextEventValue += 1;
+        uint64_t ev = h.nextEventValue;
+        [h.queue signalEvent:h.sharedEvent value:ev];
+        *out_event_val = ev;
+        return 0;
+    }
+}
+
+int studio_qwen3_wait_decode_batch(
+    StudioQwen3Engine *engine,
+    uint32_t slot,
+    uint64_t event_val,
+    uint32_t num_logits,
+    uint32_t *out_token_ids,
+    char *err_buf,
+    size_t err_buf_len)
+{
+    if (!engine || !out_token_ids || num_logits > Q3_MAX_LOGIT_TOKENS) {
+        set_err(err_buf, err_buf_len, @"Invalid arguments to studio_qwen3_wait_decode_batch");
+        return -1;
+    }
+    @autoreleasepool {
+        StudioQwen3Holder *h = (__bridge StudioQwen3Holder *)engine;
+        BOOL ok = [h.sharedEvent waitUntilSignaledValue:event_val timeoutMS:60000];
+        if (!ok) {
+            set_err(err_buf, err_buf_len, @"Timed out waiting on pipelined batch MTLSharedEvent");
+            return -1;
+        }
+        id<MTLBuffer> aout_buf = ((slot & 1u) == 0u) ? h.batchArgmaxOutBuf : h.batchArgmaxOutBuf1;
+        if (num_logits > 0u) {
+            memcpy(out_token_ids, aout_buf.contents, (size_t)num_logits * sizeof(uint32_t));
+        }
+        return 0;
+    }
 }
 
 const float *studio_qwen3_logits_ptr(const StudioQwen3Engine *engine) {

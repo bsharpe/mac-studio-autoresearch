@@ -3,6 +3,7 @@ pub mod kv_cache;
 pub mod sampler;
 pub mod scheduler;
 pub mod server;
+pub mod speculate;
 pub mod tokenizer;
 pub mod tool_parser;
 
