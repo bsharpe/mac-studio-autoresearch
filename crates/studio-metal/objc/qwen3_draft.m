@@ -367,6 +367,10 @@ StudioQwen3DraftEngine *studio_qwen3_draft_create_and_gpu_pack(
             qd_set_err(err_buf, err_buf_len, @"Invalid weight arena for draft engine");
             return NULL;
         }
+        if (![device supportsFamily:MTLGPUFamilyApple9] || ![device respondsToSelector:@selector(newMTL4CommandQueue)]) {
+            qd_set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"Device '%@' requires Metal 4+ and Apple GPU Family 9+ for draft engine", device.name]);
+            return NULL;
+        }
 
         id<MTL4CommandQueue> queue = [device newMTL4CommandQueue];
         id<MTL4CommandAllocator> allocator = [device newCommandAllocator];

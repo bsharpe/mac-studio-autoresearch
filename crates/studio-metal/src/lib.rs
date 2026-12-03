@@ -10,8 +10,9 @@ use thiserror::Error;
 pub(crate) const METALLIB_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/studio_kernels.metallib"));
 
-pub const EXPECTED_HW_MODEL: &str = "Mac16,9";
+pub const REFERENCE_HW_MODEL: &str = "Mac16,9";
 pub const PEAK_UNIFIED_BW_GBPS: f64 = 546.0;
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 #[repr(C)]
 struct StudioMetal4Context {
@@ -27,6 +28,7 @@ struct RawDeviceInfo {
     current_allocated_bytes: u64,
     has_unified_memory: u32,
     supports_metal4: u32,
+    supports_apple_gpu_family9: u32,
 }
 
 #[repr(C)]
@@ -108,8 +110,24 @@ unsafe extern "C" {
 
 #[derive(Debug, Error)]
 pub enum Metal4Error {
-    #[error("hardware contract violation: expected {expected}, found {actual}")]
-    HardwareMismatch { expected: String, actual: String },
+    #[error("unsupported hardware: {0}")]
+    UnsupportedHardware(String),
+    #[error(
+        "insufficient GPU working-set memory for {label} on {device_name} ({hw_model}): needs {required_gib:.2} GiB (+ {current_allocated_gib:.2} GiB already allocated = {projected_gib:.2} GiB), exceeds device recommendedMaxWorkingSetSize of {max_working_set_gib:.2} GiB"
+    )]
+    InsufficientWorkingSet {
+        label: String,
+        device_name: String,
+        hw_model: String,
+        required_bytes: u64,
+        required_gib: f64,
+        current_allocated_bytes: u64,
+        current_allocated_gib: f64,
+        projected_bytes: u64,
+        projected_gib: f64,
+        recommended_max_working_set_bytes: u64,
+        max_working_set_gib: f64,
+    },
     #[error("Metal 4 runtime error: {0}")]
     Runtime(String),
 }
@@ -125,6 +143,7 @@ pub struct DeviceInfo {
     pub current_allocated_bytes: u64,
     pub has_unified_memory: bool,
     pub supports_metal4: bool,
+    pub supports_apple_gpu_family9: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -183,8 +202,11 @@ pub(crate) fn cstr_from_buf(buf: &[c_char]) -> String {
         .into_owned()
 }
 
-/// Read-only probe of the host Mac's default Metal device without enforcing
-/// the `Mac16,9` inference hardware contract. Used by `studio recommend`.
+pub fn host_hw_model() -> String {
+    read_sysctl("hw.model")
+}
+
+/// Read-only probe of the host Mac's default Metal device without allocating a Metal 4 queue.
 pub fn probe_host_device() -> Result<DeviceInfo, Metal4Error> {
     let mut raw = RawDeviceInfo {
         device_name: [0; 128],
@@ -194,6 +216,7 @@ pub fn probe_host_device() -> Result<DeviceInfo, Metal4Error> {
         current_allocated_bytes: 0,
         has_unified_memory: 0,
         supports_metal4: 0,
+        supports_apple_gpu_family9: 0,
     };
     let rc = unsafe { studio_metal_probe_host_device(&mut raw) };
     if rc != 0 {
@@ -202,29 +225,73 @@ pub fn probe_host_device() -> Result<DeviceInfo, Metal4Error> {
         ));
     }
     Ok(DeviceInfo {
-        hw_model: read_sysctl("hw.model"),
+        hw_model: host_hw_model(),
         device_name: cstr_from_buf(&raw.device_name),
         architecture_name: cstr_from_buf(&raw.architecture_name),
         recommended_max_working_set_bytes: raw.recommended_max_working_set_bytes,
-        recommended_max_working_set_gib: (raw.recommended_max_working_set_bytes as f64)
-            / (1024.0 * 1024.0 * 1024.0),
+        recommended_max_working_set_gib: (raw.recommended_max_working_set_bytes as f64) / GIB,
         max_buffer_length_bytes: raw.max_buffer_length_bytes,
         current_allocated_bytes: raw.current_allocated_bytes,
         has_unified_memory: raw.has_unified_memory != 0,
         supports_metal4: raw.supports_metal4 != 0,
+        supports_apple_gpu_family9: raw.supports_apple_gpu_family9 != 0,
     })
 }
 
+/// Enforces the hardware capability contract: Apple Silicon unified memory + Metal 4+ + Apple GPU Family 9+ (M3/M4+).
+pub fn require_metal4_apple9() -> Result<DeviceInfo, Metal4Error> {
+    let info = probe_host_device()?;
+    if !info.has_unified_memory {
+        return Err(Metal4Error::UnsupportedHardware(format!(
+            "device '{}' ({}) does not have Apple Silicon unified memory",
+            info.device_name, info.hw_model
+        )));
+    }
+    if !info.supports_metal4 {
+        return Err(Metal4Error::UnsupportedHardware(format!(
+            "device '{}' ({}) does not support Metal 4 (requires macOS 26+ with Metal 4 API)",
+            info.device_name, info.hw_model
+        )));
+    }
+    if !info.supports_apple_gpu_family9 {
+        return Err(Metal4Error::UnsupportedHardware(format!(
+            "device '{}' ({}, arch '{}') does not support Apple GPU Family 9+ (Apple M3/M4+ required for native bfloat16 simdgroup_matrix kernels)",
+            info.device_name, info.hw_model, info.architecture_name
+        )));
+    }
+    Ok(info)
+}
+
+/// Enforces Metal 4+ + Apple GPU Family 9+ AND verifies `current_allocated_bytes + additional_bytes`
+/// fits within the device's `recommendedMaxWorkingSetSize`.
+pub fn require_working_set_fit(
+    additional_bytes: u64,
+    label: &str,
+) -> Result<DeviceInfo, Metal4Error> {
+    let info = require_metal4_apple9()?;
+    let projected_bytes = info.current_allocated_bytes.saturating_add(additional_bytes);
+    if projected_bytes > info.recommended_max_working_set_bytes {
+        return Err(Metal4Error::InsufficientWorkingSet {
+            label: label.to_string(),
+            device_name: info.device_name,
+            hw_model: info.hw_model,
+            required_bytes: additional_bytes,
+            required_gib: (additional_bytes as f64) / GIB,
+            current_allocated_bytes: info.current_allocated_bytes,
+            current_allocated_gib: (info.current_allocated_bytes as f64) / GIB,
+            projected_bytes,
+            projected_gib: (projected_bytes as f64) / GIB,
+            recommended_max_working_set_bytes: info.recommended_max_working_set_bytes,
+            max_working_set_gib: info.recommended_max_working_set_gib,
+        });
+    }
+    Ok(info)
+}
+
 impl Metal4Runtime {
-    /// Initializes the Metal 4 runtime and enforces the fixed `Mac16,9` hardware contract.
+    /// Initializes the Metal 4 runtime after verifying Metal 4+ and Apple GPU Family 9+ support.
     pub fn new() -> Result<Self, Metal4Error> {
-        let hw_model = read_sysctl("hw.model");
-        if hw_model != EXPECTED_HW_MODEL {
-            return Err(Metal4Error::HardwareMismatch {
-                expected: EXPECTED_HW_MODEL.to_string(),
-                actual: hw_model,
-            });
-        }
+        let info = require_metal4_apple9()?;
 
         let mut err_buf = [0 as c_char; 512];
         let ctx = unsafe {
@@ -238,7 +305,10 @@ impl Metal4Runtime {
         if ctx.is_null() {
             return Err(Metal4Error::Runtime(cstr_from_buf(&err_buf)));
         }
-        Ok(Self { ctx, hw_model })
+        Ok(Self {
+            ctx,
+            hw_model: info.hw_model,
+        })
     }
 
     pub fn device_info(&self) -> Result<DeviceInfo, Metal4Error> {
@@ -250,6 +320,7 @@ impl Metal4Runtime {
             current_allocated_bytes: 0,
             has_unified_memory: 0,
             supports_metal4: 0,
+            supports_apple_gpu_family9: 0,
         };
         let rc = unsafe { studio_metal4_device_info(self.ctx, &mut raw) };
         if rc != 0 {
@@ -260,12 +331,12 @@ impl Metal4Runtime {
             device_name: cstr_from_buf(&raw.device_name),
             architecture_name: cstr_from_buf(&raw.architecture_name),
             recommended_max_working_set_bytes: raw.recommended_max_working_set_bytes,
-            recommended_max_working_set_gib: (raw.recommended_max_working_set_bytes as f64)
-                / (1024.0 * 1024.0 * 1024.0),
+            recommended_max_working_set_gib: (raw.recommended_max_working_set_bytes as f64) / GIB,
             max_buffer_length_bytes: raw.max_buffer_length_bytes,
             current_allocated_bytes: raw.current_allocated_bytes,
             has_unified_memory: raw.has_unified_memory != 0,
             supports_metal4: raw.supports_metal4 != 0,
+            supports_apple_gpu_family9: raw.supports_apple_gpu_family9 != 0,
         })
     }
 
@@ -399,11 +470,12 @@ mod tests {
 
     #[test]
     fn metal4_runtime_vec_add_and_dequant4_parity() {
-        let mut rt = Metal4Runtime::new().expect("Metal 4 init failed on Mac16,9");
+        let mut rt = Metal4Runtime::new().expect("Metal 4 init failed on Apple9+ Metal 4 host");
         let info = rt.device_info().expect("device_info failed");
         assert!(info.supports_metal4);
+        assert!(info.supports_apple_gpu_family9);
         assert!(info.has_unified_memory);
-        assert!(info.device_name.contains("M4 Max"));
+        assert!(info.recommended_max_working_set_bytes > 0);
 
         let vadd = rt.probe_vec_add(65_536).expect("vec_add failed");
         assert!(vadd.passed, "vec_add max_err={}", vadd.max_abs_error);
@@ -413,5 +485,17 @@ mod tests {
             .probe_dequant4_gemv(4096, 2048)
             .expect("dequant4_gemv failed");
         assert!(dq.passed, "dequant4 max_err={}", dq.max_abs_error);
+    }
+
+    #[test]
+    fn working_set_fit_enforces_device_budget() {
+        let info = require_working_set_fit(16 * 1024 * 1024, "test_small_16mib")
+            .expect("16 MiB should fit inside GPU working set");
+        assert!(info.supports_metal4);
+        assert!(info.supports_apple_gpu_family9);
+
+        let err = require_working_set_fit(10u64 * 1024 * 1024 * 1024 * 1024, "test_10tib")
+            .expect_err("10 TiB must be rejected by working-set fit check");
+        assert!(matches!(err, Metal4Error::InsufficientWorkingSet { .. }));
     }
 }

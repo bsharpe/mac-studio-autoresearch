@@ -1,5 +1,5 @@
 use crate::qwen3::{Q3PackOp, Q3QuantTensorAddrs, Q3ShardSlice, WeightArena};
-use crate::{METALLIB_BYTES, Metal4Error, cstr_from_buf};
+use crate::{METALLIB_BYTES, Metal4Error, cstr_from_buf, require_working_set_fit};
 use std::os::raw::{c_char, c_int};
 
 pub const QD_NUM_LAYERS: usize = 28;
@@ -8,6 +8,13 @@ pub const QD_INTER_DIM: usize = 3072;
 pub const QD_VOCAB_SIZE: usize = 151_936;
 pub const QD_MAX_DRAFT_K: usize = 16;
 pub const QD_DEFAULT_MAX_SEQ_LEN: u32 = 32_768;
+/// Strict 16-bit unquantized BF16 K+V bytes per token: 28 layers * 8 KV heads * 128 dim * 2 (K+V) * 2 B.
+pub const QD_KV_BYTES_PER_TOKEN: u64 = (QD_NUM_LAYERS as u64) * 8 * 128 * 2 * 2;
+pub const QD_SCRATCH_OVERHEAD_BYTES: u64 = 32 * 1024 * 1024;
+
+pub fn qd_kv_bytes_for_seq_len(max_seq_len: u32) -> u64 {
+    (max_seq_len as u64) * QD_KV_BYTES_PER_TOKEN
+}
 
 #[repr(C)]
 struct StudioQwen3DraftEngine {
@@ -105,6 +112,11 @@ impl Qwen3DraftEngine {
         rms_eps: f32,
         rope_theta: f32,
     ) -> Result<Self, Metal4Error> {
+        let kv_bytes = qd_kv_bytes_for_seq_len(max_seq_len);
+        require_working_set_fit(
+            kv_bytes + QD_SCRATCH_OVERHEAD_BYTES,
+            &format!("draft BF16 KV cache ({max_seq_len} ctx) + scratch"),
+        )?;
         let mut err_buf = [0 as c_char; 512];
         let raw = unsafe {
             studio_qwen3_draft_create_and_gpu_pack(

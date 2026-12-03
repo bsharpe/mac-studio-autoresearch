@@ -175,6 +175,18 @@ StudioMetal4Context *studio_metal4_create(
             set_err(err_buf, err_buf_len, @"MTLCreateSystemDefaultDevice() returned nil");
             return NULL;
         }
+        if (!device.hasUnifiedMemory) {
+            set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"Device '%@' does not have Apple Silicon unified memory", device.name]);
+            return NULL;
+        }
+        if (![device supportsFamily:MTLGPUFamilyApple9]) {
+            set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"Device '%@' does not support Apple GPU Family 9+ (Apple M3/M4+ required for native bfloat16 simdgroup_matrix kernels)", device.name]);
+            return NULL;
+        }
+        if (![device respondsToSelector:@selector(newMTL4CommandQueue)]) {
+            set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"Device '%@' does not support Metal 4 (requires macOS 26+ with Metal 4 API)", device.name]);
+            return NULL;
+        }
 
         id<MTL4CommandQueue> queue = [device newMTL4CommandQueue];
         if (!queue) {
@@ -295,6 +307,7 @@ int studio_metal4_device_info(
         out_info->current_allocated_bytes = h.device.currentAllocatedSize;
         out_info->has_unified_memory = h.device.hasUnifiedMemory ? 1u : 0u;
         out_info->supports_metal4 = (h.queue != nil) ? 1u : 0u;
+        out_info->supports_apple_gpu_family9 = [h.device supportsFamily:MTLGPUFamilyApple9] ? 1u : 0u;
         return 0;
     }
 }
@@ -318,6 +331,7 @@ int studio_metal_probe_host_device(StudioDeviceInfo *out_info)
         out_info->current_allocated_bytes = device.currentAllocatedSize;
         out_info->has_unified_memory = device.hasUnifiedMemory ? 1u : 0u;
         out_info->supports_metal4 = [device respondsToSelector:@selector(newMTL4CommandQueue)] ? 1u : 0u;
+        out_info->supports_apple_gpu_family9 = [device supportsFamily:MTLGPUFamilyApple9] ? 1u : 0u;
         return 0;
     }
 }

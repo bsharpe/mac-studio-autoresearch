@@ -6,6 +6,7 @@
 #import <math.h>
 #import <stdio.h>
 #import <string.h>
+#import <sys/mman.h>
 #import <time.h>
 
 // The scratch capacity and dispatch limit must agree at every context length.
@@ -302,7 +303,23 @@ StudioWeightArena *studio_weight_arena_alloc(
             set_err(err_buf, err_buf_len, @"MTLCreateSystemDefaultDevice() returned nil");
             return NULL;
         }
+        if (!device.hasUnifiedMemory) {
+            set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"Device '%@' does not have Apple Silicon unified memory", device.name]);
+            return NULL;
+        }
+        if (![device supportsFamily:MTLGPUFamilyApple9]) {
+            set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"Device '%@' does not support Apple GPU Family 9+ (Apple M3/M4+ required)", device.name]);
+            return NULL;
+        }
+        if (![device respondsToSelector:@selector(newMTL4CommandQueue)]) {
+            set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"Device '%@' does not support Metal 4 API", device.name]);
+            return NULL;
+        }
         size_t aligned_len = (total_bytes + 16383u) & ~(size_t)16383u;
+        if (aligned_len > device.maxBufferLength) {
+            set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"Weight arena %.2f GiB exceeds device maxBufferLength (%.2f GiB)", (double)aligned_len / (1024.0 * 1024.0 * 1024.0), (double)device.maxBufferLength / (1024.0 * 1024.0 * 1024.0)]);
+            return NULL;
+        }
         id<MTLBuffer> buf = [device newBufferWithLength:aligned_len options:MTLResourceStorageModeShared];
         if (!buf) {
             set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"Failed to allocate %.2f GiB weight arena MTLBuffer", (double)aligned_len / (1024.0 * 1024.0 * 1024.0)]);
@@ -340,6 +357,139 @@ id<MTLDevice> studio_weight_arena_mtl_device(StudioWeightArena *arena) {
     return h.device;
 }
 
+static uint32_t op_shard_mask(const Q3PackOp *op) {
+    if (op->kind == Q3_PACK_COPY) {
+        return 1u << op->shard0;
+    } else if (op->kind == Q3_PACK_INTERLEAVE_SB2 || op->kind == Q3_PACK_INTERLEAVE_ROWS) {
+        return (1u << op->shard0) | (1u << op->shard1);
+    } else if (op->kind == Q3_PACK_INTERLEAVE_ROWS_SB2) {
+        return (1u << op->shard0) | (1u << op->shard1) | (1u << op->shard2) | (1u << op->shard3);
+    }
+    return 0u;
+}
+
+static void encode_pack_op(
+    id<MTL4ComputeCommandEncoder> penc,
+    id<MTL4ArgumentTable> arg_table,
+    id<MTLComputePipelineState> psoPackCopy,
+    id<MTLComputePipelineState> psoPackSb2,
+    id<MTLComputePipelineState> psoPackRows,
+    id<MTLComputePipelineState> psoPackRowsSb2,
+    const Q3PackOp *op,
+    uint64_t dst_gpu,
+    const uint64_t src_gpus[4],
+    const uint64_t src_offs[4],
+    const uint64_t src_lens[4],
+    uint8_t *pu_ptr,
+    uint64_t pu_gpu,
+    size_t *pu_cur)
+{
+    if (op->kind == Q3_PACK_COPY) {
+        PackCopyParams cp = {
+            .src_off = src_offs[0],
+            .dst_off = op->dst_off,
+            .len_bytes = op->len_or_count,
+            .shard_len = src_lens[0],
+        };
+        uint64_t p_addr = push_uniform(pu_ptr, pu_gpu, pu_cur, &cp, sizeof(cp));
+        [penc setComputePipelineState:psoPackCopy];
+        [arg_table setAddress:src_gpus[0] atIndex:0];
+        [arg_table setAddress:dst_gpu atIndex:1];
+        [arg_table setAddress:p_addr atIndex:2];
+        [penc setArgumentTable:arg_table];
+        uint64_t threads = (op->len_or_count + 15u) >> 4;
+        NSUInteger tgs = (NSUInteger)((threads + 255u) >> 8);
+        if (tgs == 0) tgs = 1;
+        [penc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else if (op->kind == Q3_PACK_INTERLEAVE_SB2) {
+        PackSb2Params sp = {
+            .s_off = src_offs[0],
+            .b_off = src_offs[1],
+            .dst_u32_off = op->dst_off >> 2,
+            .count_pairs = op->len_or_count,
+        };
+        uint64_t p_addr = push_uniform(pu_ptr, pu_gpu, pu_cur, &sp, sizeof(sp));
+        [penc setComputePipelineState:psoPackSb2];
+        [arg_table setAddress:src_gpus[0] atIndex:0];
+        [arg_table setAddress:src_gpus[1] atIndex:1];
+        [arg_table setAddress:dst_gpu atIndex:2];
+        [arg_table setAddress:p_addr atIndex:3];
+        [penc setArgumentTable:arg_table];
+        uint64_t threads = (op->len_or_count + 3u) >> 2;
+        NSUInteger tgs = (NSUInteger)((threads + 255u) >> 8);
+        if (tgs == 0) tgs = 1;
+        [penc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else if (op->kind == Q3_PACK_INTERLEAVE_ROWS) {
+        PackRowsParams rp = {
+            .g_off = src_offs[0],
+            .u_off = src_offs[1],
+            .dst_off = op->dst_off,
+            .g_shard_len = src_lens[0],
+            .u_shard_len = src_lens[1],
+            .num_rows = op->param0,
+            .row_bytes = op->param1,
+        };
+        uint64_t p_addr = push_uniform(pu_ptr, pu_gpu, pu_cur, &rp, sizeof(rp));
+        [penc setComputePipelineState:psoPackRows];
+        [arg_table setAddress:src_gpus[0] atIndex:0];
+        [arg_table setAddress:src_gpus[1] atIndex:1];
+        [arg_table setAddress:dst_gpu atIndex:2];
+        [arg_table setAddress:p_addr atIndex:3];
+        [penc setArgumentTable:arg_table];
+        NSUInteger gx = (op->param0 < 4096u) ? op->param0 : 4096u;
+        NSUInteger gy = (op->param0 + 4095u) / 4096u;
+        [penc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    } else if (op->kind == Q3_PACK_INTERLEAVE_ROWS_SB2) {
+        PackRowsSb2Params rsp = {
+            .gs_off = src_offs[0],
+            .gb_off = src_offs[1],
+            .us_off = src_offs[2],
+            .ub_off = src_offs[3],
+            .dst_u32_off = op->dst_off >> 2,
+            .num_rows = op->param0,
+            .groups_per_row = op->param1,
+        };
+        uint64_t p_addr = push_uniform(pu_ptr, pu_gpu, pu_cur, &rsp, sizeof(rsp));
+        [penc setComputePipelineState:psoPackRowsSb2];
+        [arg_table setAddress:src_gpus[0] atIndex:0];
+        [arg_table setAddress:src_gpus[1] atIndex:1];
+        [arg_table setAddress:src_gpus[2] atIndex:2];
+        [arg_table setAddress:src_gpus[3] atIndex:3];
+        [arg_table setAddress:dst_gpu atIndex:4];
+        [arg_table setAddress:p_addr atIndex:5];
+        [penc setArgumentTable:arg_table];
+        uint64_t total = (uint64_t)op->param0 * (uint64_t)op->param1;
+        NSUInteger tgs = (NSUInteger)((total + 255u) >> 8);
+        if (tgs == 0) tgs = 1;
+        [penc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+}
+
+static id<MTLBuffer> wrap_shard_subslice(
+    id<MTLDevice> device,
+    const Q3ShardSlice *shard,
+    uint64_t raw_off,
+    uint64_t slice_len,
+    uint64_t *out_rel_off,
+    uint64_t *out_sub_len)
+{
+    uint64_t page_start = raw_off & ~(uint64_t)16383u;
+    uint64_t rel_off = raw_off - page_start;
+    uint64_t end_off = raw_off + slice_len;
+    uint64_t page_end = (end_off + 16383u) & ~(uint64_t)16383u;
+    if (page_end == page_start) page_end = page_start + 16384u;
+    size_t sub_len = (size_t)(page_end - page_start);
+    id<MTLBuffer> buf = [device newBufferWithBytesNoCopy:(void *)(shard->ptr + page_start)
+                                                  length:sub_len
+                                                 options:MTLResourceStorageModeShared
+                                             deallocator:nil];
+    if (!buf) return nil;
+    uint64_t rem = (shard->len > page_start) ? ((uint64_t)shard->len - page_start) : (uint64_t)sub_len;
+    *out_rel_off = rel_off;
+    *out_sub_len = ((uint64_t)sub_len < rem) ? (uint64_t)sub_len : rem;
+    return buf;
+}
+
 static StudioQwen3Engine *create_engine_impl(
     const uint8_t *metallib_bytes,
     size_t metallib_len,
@@ -369,6 +519,10 @@ static StudioQwen3Engine *create_engine_impl(
         double t_init0 = now_ms();
         StudioWeightArenaHolder *arena_h = (__bridge StudioWeightArenaHolder *)arena;
         id<MTLDevice> device = arena_h.device;
+        if (![device supportsFamily:MTLGPUFamilyApple9] || ![device respondsToSelector:@selector(newMTL4CommandQueue)]) {
+            set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"Device '%@' requires Metal 4+ and Apple GPU Family 9+ (Apple M3/M4+)", device.name]);
+            return NULL;
+        }
 
         id<MTL4CommandQueue> queue = [device newMTL4CommandQueue];
         id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
@@ -413,28 +567,24 @@ static StudioQwen3Engine *create_engine_impl(
             return NULL;
         }
 
-        // Optional async zero-copy GPU weight packing:
-        // Wraps mmap'd safetensors shards via newBufferWithBytesNoCopy and submits ONE barrier-free
-        // Metal 4 command buffer that wires & packs all 16 GiB at ~455 GB/s CONCURRENTLY while the
-        // CPU allocates KV cache/scratch buffers and compiles all 47 inference PSOs in parallel!
+        // Optional zero-copy GPU weight packing:
+        // - Fast async path (48 GiB+ Macs where arena + all shards + 1 GiB fits in working set):
+        //   wraps all mmap'd shards via newBufferWithBytesNoCopy and submits ONE barrier-free
+        //   Metal 4 command buffer that packs 16 GiB at ~455 GB/s CONCURRENTLY while the CPU
+        //   allocates KV cache/scratch buffers and compiles all 47 inference PSOs in parallel!
+        // - Staged low-memory path (32-36 GiB Macs):
+        //   packs one ~4 GiB shard at a time (plus page-aligned sub-slices for rare cross-shard
+        //   ops) and releases each shard's residency + madvise(MADV_DONTNEED) before the next,
+        //   keeping peak boot GPU residency at ~20 GiB instead of ~32 GiB!
         bool launched_gpu_pack = false;
         double t_pack_start = 0.0;
+        double staged_pack_ms = 0.0;
+        uint64_t pack_event_val = 0;
         id<MTLResidencySet> pack_rs = nil;
         id<MTLBuffer> pack_u_buf = nil;
         id<MTLBuffer> shard_bufs[8] = { nil };
         if (shards && num_shards > 0u && ops && num_ops > 0u) {
             t_pack_start = now_ms();
-            for (uint32_t i = 0; i < num_shards; ++i) {
-                size_t alen = (shards[i].len + 16383u) & ~(size_t)16383u;
-                shard_bufs[i] = [device newBufferWithBytesNoCopy:(void *)shards[i].ptr
-                                                          length:alen
-                                                         options:MTLResourceStorageModeShared
-                                                     deallocator:nil];
-                if (!shard_bufs[i]) {
-                    set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"newBufferWithBytesNoCopy failed for shard %u (len=%zu)", i, alen]);
-                    return NULL;
-                }
-            }
 
             static NSString * const kPackNames[4] = {
                 @"q3_pack_copy_bytes",
@@ -469,123 +619,233 @@ static StudioQwen3Engine *create_engine_impl(
                 return NULL;
             }
 
-            MTLResidencySetDescriptor *prs_desc = [[MTLResidencySetDescriptor alloc] init];
-            prs_desc.initialCapacity = num_shards + 2u;
-            prs_desc.label = @"studio.qwen3.gpu_pack_residency";
-            pack_rs = [device newResidencySetWithDescriptor:prs_desc error:&err];
-            if (!pack_rs) {
-                set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"Pack ResidencySet failed: %@", err.localizedDescription]);
-                return NULL;
-            }
-            id<MTLAllocation> pack_allocs[10];
-            uint32_t pa_cnt = 0u;
-            pack_allocs[pa_cnt++] = arena_h.buffer;
-            pack_allocs[pa_cnt++] = pack_u_buf;
+            uint64_t total_shards_bytes = 0u;
             for (uint32_t i = 0; i < num_shards; ++i) {
-                pack_allocs[pa_cnt++] = shard_bufs[i];
+                total_shards_bytes += (uint64_t)((shards[i].len + 16383u) & ~(size_t)16383u);
             }
-            [pack_rs addAllocations:pack_allocs count:pa_cnt];
-            [pack_rs commit];
-            [pack_rs requestResidency];
-            [queue addResidencySet:pack_rs];
+            const uint64_t arena_len_bytes = (uint64_t)arena_h.buffer.length;
+            const bool use_staged_pack = (num_shards > 1u) &&
+                (arena_len_bytes + total_shards_bytes + (1024ull * 1024ull * 1024ull) > device.recommendedMaxWorkingSetSize);
 
             uint8_t *pu_ptr = (uint8_t *)pack_u_buf.contents;
             uint64_t pu_gpu = pack_u_buf.gpuAddress;
-            size_t pu_cur = 0;
             uint64_t dst_gpu = arena_h.buffer.gpuAddress;
 
-            [allocator reset];
-            [cb beginCommandBufferWithAllocator:allocator];
-            id<MTL4ComputeCommandEncoder> penc = [cb computeCommandEncoder];
-
-            for (uint32_t i = 0; i < num_ops; ++i) {
-                const Q3PackOp *op = &ops[i];
-                if (op->kind == Q3_PACK_COPY) {
-                    PackCopyParams cp = {
-                        .src_off = op->src_off0,
-                        .dst_off = op->dst_off,
-                        .len_bytes = op->len_or_count,
-                        .shard_len = (uint64_t)shards[op->shard0].len,
-                    };
-                    uint64_t p_addr = push_uniform(pu_ptr, pu_gpu, &pu_cur, &cp, sizeof(cp));
-                    [penc setComputePipelineState:psoPackCopy];
-                    [arg_table setAddress:shard_bufs[op->shard0].gpuAddress atIndex:0];
-                    [arg_table setAddress:dst_gpu atIndex:1];
-                    [arg_table setAddress:p_addr atIndex:2];
-                    [penc setArgumentTable:arg_table];
-                    uint64_t threads = (op->len_or_count + 15u) >> 4;
-                    NSUInteger tgs = (NSUInteger)((threads + 255u) >> 8);
-                    if (tgs == 0) tgs = 1;
-                    [penc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                } else if (op->kind == Q3_PACK_INTERLEAVE_SB2) {
-                    PackSb2Params sp = {
-                        .s_off = op->src_off0,
-                        .b_off = op->src_off1,
-                        .dst_u32_off = op->dst_off >> 2,
-                        .count_pairs = op->len_or_count,
-                    };
-                    uint64_t p_addr = push_uniform(pu_ptr, pu_gpu, &pu_cur, &sp, sizeof(sp));
-                    [penc setComputePipelineState:psoPackSb2];
-                    [arg_table setAddress:shard_bufs[op->shard0].gpuAddress atIndex:0];
-                    [arg_table setAddress:shard_bufs[op->shard1].gpuAddress atIndex:1];
-                    [arg_table setAddress:dst_gpu atIndex:2];
-                    [arg_table setAddress:p_addr atIndex:3];
-                    [penc setArgumentTable:arg_table];
-                    uint64_t threads = (op->len_or_count + 3u) >> 2;
-                    NSUInteger tgs = (NSUInteger)((threads + 255u) >> 8);
-                    if (tgs == 0) tgs = 1;
-                    [penc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                } else if (op->kind == Q3_PACK_INTERLEAVE_ROWS) {
-                    PackRowsParams rp = {
-                        .g_off = op->src_off0,
-                        .u_off = op->src_off1,
-                        .dst_off = op->dst_off,
-                        .g_shard_len = (uint64_t)shards[op->shard0].len,
-                        .u_shard_len = (uint64_t)shards[op->shard1].len,
-                        .num_rows = op->param0,
-                        .row_bytes = op->param1,
-                    };
-                    uint64_t p_addr = push_uniform(pu_ptr, pu_gpu, &pu_cur, &rp, sizeof(rp));
-                    [penc setComputePipelineState:psoPackRows];
-                    [arg_table setAddress:shard_bufs[op->shard0].gpuAddress atIndex:0];
-                    [arg_table setAddress:shard_bufs[op->shard1].gpuAddress atIndex:1];
-                    [arg_table setAddress:dst_gpu atIndex:2];
-                    [arg_table setAddress:p_addr atIndex:3];
-                    [penc setArgumentTable:arg_table];
-                    NSUInteger gx = (op->param0 < 4096u) ? op->param0 : 4096u;
-                    NSUInteger gy = (op->param0 + 4095u) / 4096u;
-                    [penc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                } else if (op->kind == Q3_PACK_INTERLEAVE_ROWS_SB2) {
-                    PackRowsSb2Params rsp = {
-                        .gs_off = op->src_off0,
-                        .gb_off = op->src_off1,
-                        .us_off = op->src_off2,
-                        .ub_off = op->src_off3,
-                        .dst_u32_off = op->dst_off >> 2,
-                        .num_rows = op->param0,
-                        .groups_per_row = op->param1,
-                    };
-                    uint64_t p_addr = push_uniform(pu_ptr, pu_gpu, &pu_cur, &rsp, sizeof(rsp));
-                    [penc setComputePipelineState:psoPackRowsSb2];
-                    [arg_table setAddress:shard_bufs[op->shard0].gpuAddress atIndex:0];
-                    [arg_table setAddress:shard_bufs[op->shard1].gpuAddress atIndex:1];
-                    [arg_table setAddress:shard_bufs[op->shard2].gpuAddress atIndex:2];
-                    [arg_table setAddress:shard_bufs[op->shard3].gpuAddress atIndex:3];
-                    [arg_table setAddress:dst_gpu atIndex:4];
-                    [arg_table setAddress:p_addr atIndex:5];
-                    [penc setArgumentTable:arg_table];
-                    uint64_t total = (uint64_t)op->param0 * (uint64_t)op->param1;
-                    NSUInteger tgs = (NSUInteger)((total + 255u) >> 8);
-                    if (tgs == 0) tgs = 1;
-                    [penc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (!use_staged_pack) {
+                for (uint32_t i = 0; i < num_shards; ++i) {
+                    size_t alen = (shards[i].len + 16383u) & ~(size_t)16383u;
+                    shard_bufs[i] = [device newBufferWithBytesNoCopy:(void *)shards[i].ptr
+                                                              length:alen
+                                                             options:MTLResourceStorageModeShared
+                                                         deallocator:nil];
+                    if (!shard_bufs[i]) {
+                        set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"newBufferWithBytesNoCopy failed for shard %u (len=%zu)", i, alen]);
+                        return NULL;
+                    }
                 }
+
+                MTLResidencySetDescriptor *prs_desc = [[MTLResidencySetDescriptor alloc] init];
+                prs_desc.initialCapacity = num_shards + 2u;
+                prs_desc.label = @"studio.qwen3.gpu_pack_residency";
+                pack_rs = [device newResidencySetWithDescriptor:prs_desc error:&err];
+                if (!pack_rs) {
+                    set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"Pack ResidencySet failed: %@", err.localizedDescription]);
+                    return NULL;
+                }
+                id<MTLAllocation> pack_allocs[10];
+                uint32_t pa_cnt = 0u;
+                pack_allocs[pa_cnt++] = arena_h.buffer;
+                pack_allocs[pa_cnt++] = pack_u_buf;
+                for (uint32_t i = 0; i < num_shards; ++i) {
+                    pack_allocs[pa_cnt++] = shard_bufs[i];
+                }
+                [pack_rs addAllocations:pack_allocs count:pa_cnt];
+                [pack_rs commit];
+                [pack_rs requestResidency];
+                [queue addResidencySet:pack_rs];
+
+                size_t pu_cur = 0;
+                [allocator reset];
+                [cb beginCommandBufferWithAllocator:allocator];
+                id<MTL4ComputeCommandEncoder> penc = [cb computeCommandEncoder];
+
+                for (uint32_t i = 0; i < num_ops; ++i) {
+                    const Q3PackOp *op = &ops[i];
+                    uint64_t src_gpus[4] = {
+                        shard_bufs[op->shard0].gpuAddress,
+                        shard_bufs[op->shard1].gpuAddress,
+                        shard_bufs[op->shard2].gpuAddress,
+                        shard_bufs[op->shard3].gpuAddress,
+                    };
+                    uint64_t src_offs[4] = { op->src_off0, op->src_off1, op->src_off2, op->src_off3 };
+                    uint64_t src_lens[4] = {
+                        (uint64_t)shards[op->shard0].len,
+                        (uint64_t)shards[op->shard1].len,
+                        (uint64_t)shards[op->shard2].len,
+                        (uint64_t)shards[op->shard3].len,
+                    };
+                    encode_pack_op(
+                        penc, arg_table, psoPackCopy, psoPackSb2, psoPackRows, psoPackRowsSb2,
+                        op, dst_gpu, src_gpus, src_offs, src_lens, pu_ptr, pu_gpu, &pu_cur);
+                }
+                [penc endEncoding];
+                [cb endCommandBuffer];
+                id<MTL4CommandBuffer> cbs[1] = { cb };
+                [queue commit:cbs count:1];
+                pack_event_val = 1;
+                [queue signalEvent:shared_event value:pack_event_val];
+                launched_gpu_pack = true;
+            } else {
+                // Stage A: pack all single-shard ops one shard at a time (~20 GiB peak resident).
+                for (uint32_t s = 0; s < num_shards; ++s) {
+                    uint32_t smask = 1u << s;
+                    uint32_t count_for_s = 0u;
+                    for (uint32_t i = 0; i < num_ops; ++i) {
+                        if (op_shard_mask(&ops[i]) == smask) count_for_s++;
+                    }
+                    if (count_for_s == 0u) continue;
+
+                    size_t alen = (shards[s].len + 16383u) & ~(size_t)16383u;
+                    id<MTLBuffer> s_buf = [device newBufferWithBytesNoCopy:(void *)shards[s].ptr
+                                                                    length:alen
+                                                                   options:MTLResourceStorageModeShared
+                                                               deallocator:nil];
+                    if (!s_buf) {
+                        set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"Staged pack newBufferWithBytesNoCopy failed for shard %u (len=%zu)", s, alen]);
+                        return NULL;
+                    }
+
+                    MTLResidencySetDescriptor *srs_desc = [[MTLResidencySetDescriptor alloc] init];
+                    srs_desc.initialCapacity = 4;
+                    srs_desc.label = @"studio.qwen3.staged_pack_residency";
+                    id<MTLResidencySet> s_rs = [device newResidencySetWithDescriptor:srs_desc error:&err];
+                    if (!s_rs) {
+                        set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"Staged Pack ResidencySet failed: %@", err.localizedDescription]);
+                        return NULL;
+                    }
+                    id<MTLAllocation> s_allocs[3] = { arena_h.buffer, pack_u_buf, s_buf };
+                    [s_rs addAllocations:s_allocs count:3];
+                    [s_rs commit];
+                    [s_rs requestResidency];
+                    [queue addResidencySet:s_rs];
+
+                    size_t pu_cur = 0;
+                    uint64_t s_gpu = s_buf.gpuAddress;
+                    uint64_t s_len = (uint64_t)shards[s].len;
+                    [allocator reset];
+                    [cb beginCommandBufferWithAllocator:allocator];
+                    id<MTL4ComputeCommandEncoder> penc = [cb computeCommandEncoder];
+                    for (uint32_t i = 0; i < num_ops; ++i) {
+                        const Q3PackOp *op = &ops[i];
+                        if (op_shard_mask(op) != smask) continue;
+                        uint64_t src_gpus[4] = { s_gpu, s_gpu, s_gpu, s_gpu };
+                        uint64_t src_offs[4] = { op->src_off0, op->src_off1, op->src_off2, op->src_off3 };
+                        uint64_t src_lens[4] = { s_len, s_len, s_len, s_len };
+                        encode_pack_op(
+                            penc, arg_table, psoPackCopy, psoPackSb2, psoPackRows, psoPackRowsSb2,
+                            op, dst_gpu, src_gpus, src_offs, src_lens, pu_ptr, pu_gpu, &pu_cur);
+                    }
+                    [penc endEncoding];
+                    [cb endCommandBuffer];
+                    id<MTL4CommandBuffer> cbs[1] = { cb };
+                    [queue commit:cbs count:1];
+                    pack_event_val += 1;
+                    [queue signalEvent:shared_event value:pack_event_val];
+                    BOOL ok = [shared_event waitUntilSignaledValue:pack_event_val timeoutMS:60000];
+                    [queue removeResidencySet:s_rs];
+                    [s_rs endResidency];
+                    s_rs = nil;
+                    s_buf = nil;
+                    (void)madvise((void *)shards[s].ptr, shards[s].len, MADV_DONTNEED);
+                    if (!ok) {
+                        set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"Timed out waiting for staged GPU pack on shard %u", s]);
+                        return NULL;
+                    }
+                }
+
+                // Stage B: pack any cross-shard ops by wrapping ONLY each input tensor's 16 KiB-aligned page slice.
+                for (uint32_t i = 0; i < num_ops; ++i) {
+                    const Q3PackOp *op = &ops[i];
+                    uint32_t mask = op_shard_mask(op);
+                    if (mask == 0u || (mask & (mask - 1u)) == 0u) continue;
+
+                    uint32_t n_in = 0u;
+                    uint32_t in_shards[4] = { op->shard0, op->shard1, op->shard2, op->shard3 };
+                    uint64_t in_offs[4] = { op->src_off0, op->src_off1, op->src_off2, op->src_off3 };
+                    uint64_t slice_len = 0u;
+                    if (op->kind == Q3_PACK_INTERLEAVE_SB2) {
+                        n_in = 2u;
+                        slice_len = op->len_or_count * 2ull;
+                    } else if (op->kind == Q3_PACK_INTERLEAVE_ROWS) {
+                        n_in = 2u;
+                        slice_len = (uint64_t)op->param0 * (uint64_t)op->param1;
+                    } else if (op->kind == Q3_PACK_INTERLEAVE_ROWS_SB2) {
+                        n_in = 4u;
+                        slice_len = (uint64_t)op->param0 * (uint64_t)op->param1 * 2ull;
+                    } else {
+                        continue;
+                    }
+
+                    id<MTLBuffer> sub_bufs[4] = { nil, nil, nil, nil };
+                    uint64_t src_gpus[4] = { 0, 0, 0, 0 };
+                    uint64_t src_offs[4] = { 0, 0, 0, 0 };
+                    uint64_t src_lens[4] = { 0, 0, 0, 0 };
+                    for (uint32_t k = 0; k < n_in; ++k) {
+                        sub_bufs[k] = wrap_shard_subslice(
+                            device, &shards[in_shards[k]], in_offs[k], slice_len,
+                            &src_offs[k], &src_lens[k]);
+                        if (!sub_bufs[k]) {
+                            set_err(err_buf, err_buf_len, @"Staged pack wrap_shard_subslice failed for cross-shard op");
+                            return NULL;
+                        }
+                        src_gpus[k] = sub_bufs[k].gpuAddress;
+                    }
+
+                    MTLResidencySetDescriptor *crs_desc = [[MTLResidencySetDescriptor alloc] init];
+                    crs_desc.initialCapacity = n_in + 2u;
+                    crs_desc.label = @"studio.qwen3.staged_xshard_residency";
+                    id<MTLResidencySet> c_rs = [device newResidencySetWithDescriptor:crs_desc error:&err];
+                    if (!c_rs) {
+                        set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"Cross-shard Pack ResidencySet failed: %@", err.localizedDescription]);
+                        return NULL;
+                    }
+                    id<MTLAllocation> c_allocs[6];
+                    uint32_t ca_cnt = 0u;
+                    c_allocs[ca_cnt++] = arena_h.buffer;
+                    c_allocs[ca_cnt++] = pack_u_buf;
+                    for (uint32_t k = 0; k < n_in; ++k) c_allocs[ca_cnt++] = sub_bufs[k];
+                    [c_rs addAllocations:c_allocs count:ca_cnt];
+                    [c_rs commit];
+                    [c_rs requestResidency];
+                    [queue addResidencySet:c_rs];
+
+                    size_t pu_cur = 0;
+                    [allocator reset];
+                    [cb beginCommandBufferWithAllocator:allocator];
+                    id<MTL4ComputeCommandEncoder> penc = [cb computeCommandEncoder];
+                    encode_pack_op(
+                        penc, arg_table, psoPackCopy, psoPackSb2, psoPackRows, psoPackRowsSb2,
+                        op, dst_gpu, src_gpus, src_offs, src_lens, pu_ptr, pu_gpu, &pu_cur);
+                    [penc endEncoding];
+                    [cb endCommandBuffer];
+                    id<MTL4CommandBuffer> cbs[1] = { cb };
+                    [queue commit:cbs count:1];
+                    pack_event_val += 1;
+                    [queue signalEvent:shared_event value:pack_event_val];
+                    BOOL ok = [shared_event waitUntilSignaledValue:pack_event_val timeoutMS:60000];
+                    [queue removeResidencySet:c_rs];
+                    [c_rs endResidency];
+                    c_rs = nil;
+                    for (uint32_t k = 0; k < n_in; ++k) sub_bufs[k] = nil;
+                    if (!ok) {
+                        set_err(err_buf, err_buf_len, @"Timed out waiting for staged cross-shard GPU pack");
+                        return NULL;
+                    }
+                }
+
+                pack_u_buf = nil;
+                staged_pack_ms = now_ms() - t_pack_start;
             }
-            [penc endEncoding];
-            [cb endCommandBuffer];
-            id<MTL4CommandBuffer> cbs[1] = { cb };
-            [queue commit:cbs count:1];
-            [queue signalEvent:shared_event value:1];
-            launched_gpu_pack = true;
         }
 
         // Strict 16-bit (bfloat16) Paged KV cache: [48, 4, num_blocks, 16, 128] * 2 bytes each for K and V
@@ -720,7 +980,7 @@ static StudioQwen3Engine *create_engine_impl(
         h.counterHeap = counter_heap;
         h.residencySet = residency_set;
         h.sharedEvent = shared_event;
-        h.nextEventValue = launched_gpu_pack ? 1 : 0;
+        h.nextEventValue = pack_event_val;
 
         h.weightArenaBuf = arena_h.buffer;
         h.kCacheBuf = k_cache;
@@ -937,7 +1197,7 @@ static StudioQwen3Engine *create_engine_impl(
         h.ropeTheta = rope_theta;
 
         if (launched_gpu_pack) {
-            BOOL ok = [shared_event waitUntilSignaledValue:1 timeoutMS:60000];
+            BOOL ok = [shared_event waitUntilSignaledValue:pack_event_val timeoutMS:60000];
             if (out_gpu_pack_ms) *out_gpu_pack_ms = now_ms() - t_pack_start;
             [queue removeResidencySet:pack_rs];
             [pack_rs endResidency];
@@ -951,7 +1211,7 @@ static StudioQwen3Engine *create_engine_impl(
             [residency_set requestResidency];
             [queue addResidencySet:residency_set];
         } else if (out_gpu_pack_ms) {
-            *out_gpu_pack_ms = 0.0;
+            *out_gpu_pack_ms = staged_pack_ms;
         }
         if (out_engine_init_ms) *out_engine_init_ms = now_ms() - t_init0;
 

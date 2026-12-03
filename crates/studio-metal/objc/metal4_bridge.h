@@ -19,6 +19,7 @@ typedef struct {
     uint64_t current_allocated_bytes;
     uint32_t has_unified_memory;
     uint32_t supports_metal4;
+    uint32_t supports_apple_gpu_family9;
 } StudioDeviceInfo;
 
 typedef struct {

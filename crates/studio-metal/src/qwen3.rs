@@ -1,4 +1,4 @@
-use crate::{EXPECTED_HW_MODEL, METALLIB_BYTES, Metal4Error, cstr_from_buf, read_sysctl};
+use crate::{METALLIB_BYTES, Metal4Error, cstr_from_buf, require_working_set_fit};
 use serde::Serialize;
 use std::os::raw::{c_char, c_int};
 use std::sync::Arc;
@@ -11,6 +11,16 @@ pub const Q3_KV_BLOCK_SIZE: usize = 16;
 pub const Q3_MAX_BATCH_TOKENS: usize = 1024;
 pub const Q3_MAX_BATCH_SEQS: usize = 16;
 pub const Q3_MAX_LOGIT_TOKENS: usize = 64;
+/// Strict 16-bit unquantized BF16 K+V bytes per token: 48 layers * 4 KV heads * 128 dim * 2 (K+V) * 2 B.
+pub const Q3_KV_BYTES_PER_TOKEN: u64 = (Q3_NUM_LAYERS as u64) * 4 * 128 * 2 * 2;
+/// Conservative GPU activation/batch scratch overhead (256 MiB for B<=1024, C<=16).
+pub const Q3_SCRATCH_OVERHEAD_BYTES: u64 = 256 * 1024 * 1024;
+
+pub fn q3_kv_bytes_for_seq_len(max_seq_len: u32) -> u64 {
+    let bs = Q3_KV_BLOCK_SIZE as u64;
+    let aligned = ((max_seq_len as u64) + bs - 1) & !(bs - 1);
+    aligned * Q3_KV_BYTES_PER_TOKEN
+}
 
 #[repr(C)]
 struct StudioWeightArena {
@@ -367,12 +377,16 @@ pub struct WeightArena {
 
 impl WeightArena {
     pub fn alloc(total_bytes: usize) -> Result<Self, Metal4Error> {
-        let hw_model = read_sysctl("hw.model");
-        if hw_model != EXPECTED_HW_MODEL {
-            return Err(Metal4Error::HardwareMismatch {
-                expected: EXPECTED_HW_MODEL.to_string(),
-                actual: hw_model,
-            });
+        let aligned_len = ((total_bytes as u64) + 16_383) & !16_383;
+        let info = require_working_set_fit(aligned_len, "model weight arena")?;
+        if aligned_len > info.max_buffer_length_bytes {
+            return Err(Metal4Error::Runtime(format!(
+                "weight arena ({:.2} GiB) exceeds device maxBufferLength ({:.2} GiB) on {} ({})",
+                (aligned_len as f64) / (1024.0 * 1024.0 * 1024.0),
+                (info.max_buffer_length_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+                info.device_name,
+                info.hw_model
+            )));
         }
         let mut host_ptr: *mut u8 = std::ptr::null_mut();
         let mut gpu_addr: u64 = 0;
@@ -431,6 +445,26 @@ pub struct Qwen3Metal4Engine {
 unsafe impl Send for Qwen3Metal4Engine {}
 
 impl Qwen3Metal4Engine {
+    fn check_kv_and_scratch_fit(max_seq_len: u32) -> Result<(), Metal4Error> {
+        let kv_bytes = q3_kv_bytes_for_seq_len(max_seq_len);
+        let kv_half_bytes = kv_bytes / 2;
+        let info = require_working_set_fit(
+            kv_bytes + Q3_SCRATCH_OVERHEAD_BYTES,
+            &format!("BF16 KV cache ({max_seq_len} ctx) + scratch"),
+        )?;
+        if kv_half_bytes > info.max_buffer_length_bytes {
+            return Err(Metal4Error::Runtime(format!(
+                "BF16 KV buffer ({:.2} GiB each for K/V at {} ctx) exceeds device maxBufferLength ({:.2} GiB) on {} ({})",
+                (kv_half_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+                max_seq_len,
+                (info.max_buffer_length_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+                info.device_name,
+                info.hw_model
+            )));
+        }
+        Ok(())
+    }
+
     pub fn new(
         arena: WeightArena,
         addrs: &Q3ModelAddrs,
@@ -438,6 +472,7 @@ impl Qwen3Metal4Engine {
         rms_eps: f32,
         rope_theta: f32,
     ) -> Result<Self, Metal4Error> {
+        Self::check_kv_and_scratch_fit(max_seq_len)?;
         let mut err_buf = [0 as c_char; 512];
         let raw = unsafe {
             studio_qwen3_engine_create(
@@ -463,7 +498,7 @@ impl Qwen3Metal4Engine {
     }
 
     /// Zero-copy wraps mmap'd shards via `newBufferWithBytesNoCopy`, packs all model weights on the
-    /// M4 Max GPU asynchronously while building all 47 Metal PSOs in parallel on CPU.
+    /// Apple GPU asynchronously while building all 47 Metal PSOs in parallel on CPU.
     pub fn new_with_gpu_pack(
         arena: WeightArena,
         addrs: &Q3ModelAddrs,
@@ -473,6 +508,7 @@ impl Qwen3Metal4Engine {
         rms_eps: f32,
         rope_theta: f32,
     ) -> Result<(Self, f64, f64), Metal4Error> {
+        Self::check_kv_and_scratch_fit(max_seq_len)?;
         let mut err_buf = [0 as c_char; 512];
         let mut gpu_pack_ms = 0.0f64;
         let mut engine_init_ms = 0.0f64;

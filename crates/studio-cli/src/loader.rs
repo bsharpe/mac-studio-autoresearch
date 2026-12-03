@@ -2,12 +2,16 @@ use anyhow::{Context, Result, anyhow};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
-use studio_metal::draft::{QD_NUM_LAYERS, QdLayerAddrs, QdModelAddrs, Qwen3DraftEngine};
+use studio_metal::draft::{
+    QD_NUM_LAYERS, QD_SCRATCH_OVERHEAD_BYTES, QdLayerAddrs, QdModelAddrs, Qwen3DraftEngine,
+    qd_kv_bytes_for_seq_len,
+};
 use studio_metal::qwen3::{
     Q3_NUM_LAYERS, Q3_PACK_COPY, Q3_PACK_INTERLEAVE_ROWS, Q3_PACK_INTERLEAVE_ROWS_SB2,
-    Q3_PACK_INTERLEAVE_SB2, Q3LayerAddrs, Q3ModelAddrs, Q3PackOp, Q3QuantTensorAddrs, Q3ShardSlice,
-    Qwen3Metal4Engine, WeightArena,
+    Q3_PACK_INTERLEAVE_SB2, Q3_SCRATCH_OVERHEAD_BYTES, Q3LayerAddrs, Q3ModelAddrs, Q3PackOp,
+    Q3QuantTensorAddrs, Q3ShardSlice, Qwen3Metal4Engine, WeightArena, q3_kv_bytes_for_seq_len,
 };
+use studio_metal::{Metal4Error, require_working_set_fit};
 use studio_model::{Qwen3DenseMappedCheckpoint, Qwen3MappedCheckpoint};
 
 const TENSOR_ALIGN: usize = 256;
@@ -248,6 +252,16 @@ pub fn load_qwen3_engine(
         push_copy(&mut ops, loc, off);
     }
     let total_bytes = (cursor + (TENSOR_ALIGN - 1)) & !(TENSOR_ALIGN - 1);
+
+    // Pre-flight check: verify Metal 4+ + Apple GPU Family 9+ and full weights + BF16 KV + scratch
+    // fit in the device working set BEFORE allocating the 16 GiB weight arena.
+    let total_gpu_needed = (total_bytes as u64)
+        .saturating_add(q3_kv_bytes_for_seq_len(max_seq_len))
+        .saturating_add(Q3_SCRATCH_OVERHEAD_BYTES);
+    require_working_set_fit(
+        total_gpu_needed,
+        &format!("Qwen3-Coder-30B-A3B weights + BF16 KV ({max_seq_len} ctx) + scratch"),
+    )?;
 
     // 3. Allocate ONE single unified Metal 4 weight buffer (~16.00 GiB).
     let t_alloc = Instant::now();
@@ -566,6 +580,21 @@ pub fn load_optional_qwen3_draft_engine(
         push_copy(&mut ops, loc, off);
     }
     let total_bytes = (cursor + (TENSOR_ALIGN - 1)) & !(TENSOR_ALIGN - 1);
+
+    let draft_gpu_needed = (total_bytes as u64)
+        .saturating_add(qd_kv_bytes_for_seq_len(max_seq_len))
+        .saturating_add(QD_SCRATCH_OVERHEAD_BYTES);
+    match require_working_set_fit(
+        draft_gpu_needed,
+        &format!("optional Qwen3-0.6B draft model ({max_seq_len} ctx)"),
+    ) {
+        Ok(_) => {}
+        Err(err @ Metal4Error::InsufficientWorkingSet { .. }) => {
+            eprintln!("[studio] Skipping optional draft model: {err}");
+            return Ok(None);
+        }
+        Err(err) => return Err(err.into()),
+    }
 
     let arena = WeightArena::alloc(total_bytes).context("failed to allocate draft weight arena")?;
     let gpu_base = arena.gpu_addr();

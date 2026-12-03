@@ -43,6 +43,8 @@ pub struct AppState {
     pub tokenizer: Arc<Qwen3Tokenizer>,
     pub model_snapshot: String,
     pub max_seq_len: u32,
+    pub hardware_model: String,
+    pub gpu_name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -188,7 +190,8 @@ async fn handle_health(State(state): State<AppState>) -> Response {
     match state.scheduler.health().await {
         Ok(h) => Json(json!({
             "status": "ok",
-            "hardware": "Mac16,9",
+            "hardware": state.hardware_model,
+            "gpu": state.gpu_name,
             "model": SERVED_MODEL_ID,
             "model_snapshot": state.model_snapshot,
             "scheduler": h,

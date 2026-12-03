@@ -119,7 +119,7 @@ publish_receipt() {
       exit_code: $exit_code,
       failure: (if ($failure | length) > 0 then $failure else null end),
       hardware: {
-        expected_model: "Mac16,9",
+        hardware_contract: "Metal 4+ & Apple GPU Family 9+ & working-set fit",
         observed_model: $hw_model,
         iogpu_wired_limit_mb: $wired_limit_mb
       },
@@ -195,12 +195,6 @@ EOF
 }
 
 trap 'publish_receipt' EXIT
-
-if [[ "$HW_MODEL" != "Mac16,9" ]]; then
-  FAILURE_MSG="Hardware mismatch: expected Mac16,9, found ${HW_MODEL}"
-  EXIT_CODE=1
-  exit 1
-fi
 
 echo "[1/5] Building release workspace (Rust + Metal 4 bridge + offline .metallib) ..."
 if run_bounded cargo build --release --workspace; then

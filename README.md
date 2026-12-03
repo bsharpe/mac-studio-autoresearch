@@ -1,9 +1,11 @@
 # mac-studio-autoresearch
 
-Autoresearched Rust + Metal 4 LLM inference engine for worthwhile models, built
-for a single, fixed Apple Mac Studio (`Mac16,9`, M4 Max 64 GiB) machine, modeled
-on [`tobi/dgx-station-autoresearch`](https://github.com/tobi/dgx-station-autoresearch).
-**No hardware configuration, no portability layer, no alternate-machine support.**
+Autoresearched Rust + Metal 4 LLM inference engine for Apple Silicon Macs
+(M3/M4/M5+ with Metal 4 and sufficient GPU working-set memory; tuned and
+benchmarked on an Apple Mac Studio `Mac16,9`, M4 Max 64 GiB), modeled on
+[`tobi/dgx-station-autoresearch`](https://github.com/tobi/dgx-station-autoresearch).
+**Zero hardware configuration files, no fallback backends—enforces Metal 4+,
+Apple GPU Family 9+, and GPU working-set fit directly at runtime.**
 
 The goal is useful local inference, not a model zoo: pick models worth running,
 implement hardware-specialized Metal 4 kernels and serving infrastructure, and
@@ -30,17 +32,17 @@ Mac Model Recommender (strict 16-bit unquantized BF16 KV math)
 ================================================================
   Host:       Mac16,9 | Apple M4 Max (Apple M4 Max)
   Memory:     64.0 GiB unified | 51.84 GiB GPU working set | -4.0 GiB OS reserve => 47.84 GiB usable
-  Bandwidth:  ~546 GB/s est. | Target context: 128k tokens | Metal 4: yes
+  Bandwidth:  ~546 GB/s est. | Target context: 128k tokens | Metal 4: yes | Apple9+: yes
 
 Top Pick: Qwen3-Coder-30B-A3B-Instruct (4-bit MLX) [studio serve (Metal 4)]
   Memory:     16.00 GiB weights + 12.00 GiB BF16 KV @ 128k + 0.13 GiB scratch = 28.13 GiB (19.71 GiB headroom)
-  Speed:      ~201.3 tok/s single-stream decode (measured) | Max BF16 context: 256k
+  Speed:      ~207.5 tok/s single-stream decode (measured) | Max BF16 context: 256k
   HF Repo:    rao-studios/Qwen3-Coder-30B-A3B-Instruct-mlx-4bit
   Run:        ./target/release/studio serve --port 8080 --max-seq-len 131072
 
 FIT    MODEL                          QUANT      WEIGHTS   KV@TGT   TOTAL MAX_CTX   EST_TPS  RUNTIME
 ----------------------------------------------------------------------------------------------------------------
-FIT    Qwen3-Coder-30B-A3B-Instruct   4-bit MLX    16.0G    12.0G   28.1G    256k      201*  studio serve (Metal 4)
+FIT    Qwen3-Coder-30B-A3B-Instruct   4-bit MLX    16.0G    12.0G   28.1G    256k      208*  studio serve (Metal 4)
 FIT    Qwen3-Coder-30B-A3B-Instruct   8-bit MLX    32.5G    12.0G   45.0G    158k       ~72  mlx-lm
 FIT    Qwen3-14B                      4-bit MLX     8.4G    20.0G   28.7G    128k       ~41  mlx-lm
 SHORT  Qwen3-Next-80B-A3B-Instruct    4-bit MLX    45.0G     3.0G   48.8G     89k      ~123  mlx-lm
@@ -52,11 +54,13 @@ SHORT  Qwen3-32B                      4-bit MLX    18.5G    32.0G   51.0G    115
 Then serve the top pick:
 
 ```bash
-# On Mac16,9 (native Metal 4 engine): symlink the checkpoint once, then serve
+# On any Metal 4 + Apple GPU Family 9+ Mac (M3/M4/M5+, >= 32 GiB unified memory):
+# symlink the checkpoint once, then serve (`--max-seq-len` defaults to 128k when it fits,
+# or auto-sizes down to fit 32–36 GiB GPU working sets with strict 16-bit BF16 KV)
 mkdir -p models && ln -s "$(hf download rao-studios/Qwen3-Coder-30B-A3B-Instruct-mlx-4bit --quiet)" models/qwen3-coder-30b-a3b-4bit
 ./target/release/studio serve --port 8080
 
-# On any other Apple Silicon Mac: run the exact `mlx_lm.server` command printed under `Run:`
+# On smaller-memory or M1/M2 Macs: run the exact `mlx_lm.server` command printed under `Run:`
 ```
 
 Test the live OpenAI endpoint from another terminal:
@@ -100,18 +104,24 @@ Compared with commit `265fa21`, the Metal 4 GPU weight-packing, prefill, MoE, ro
 
 ## Systems & Architecture Decisions
 
-- **Zero-config, single-machine specialization**: Enforces `Mac16,9` (Apple M4
-  Max, `applegpu_g16s`) at runtime and rejects mismatched hardware. No device
-  selectors, portability layers, or tuning config files; shader workgroup sizes,
-  `simdgroup_matrix` tiles, and memory layouts are tuned directly for 40 M4 Max
-  GPU cores and 546 GB/s unified memory.
+- **Zero-config capability-gated Metal 4 engine**: Verifies **Metal 4+**
+  (`newMTL4CommandQueue`), **Apple GPU Family 9+** (`MTLGPUFamilyApple9`,
+  Apple M3/M4/M5+ required for native `bfloat16` `simdgroup_matrix` kernels), and
+  **GPU working-set memory fit** (`recommendedMaxWorkingSetSize`) at runtime—no
+  hardcoded Mac model ID, no device selectors, no fallback backends, and no
+  tuning config files. Shader workgroup sizes, `simdgroup_matrix` tiles, and
+  memory layouts are tuned directly for Apple9+ / M4 Max unified memory.
 - **0.97-second engine boot / 1.08–1.28-second HTTP server ready (vs 2.91 s for `mlx-lm`)**:
   Zero-copy `mmap` (`MAP_SHARED`) of MLX safetensors shards wrapped directly via
   `newBufferWithBytesNoCopy`, followed by a single barrier-free Metal 4 GPU
   packing command buffer (`~455 GB/s`, packing 16 GiB into a 256B-aligned
   `WeightArena` asynchronously while 47 inference PSOs compile in parallel on
   CPU), backed by one pre-committed `MTLResidencySet` attached to
-  `MTL4CommandQueue` and offline `.metal` → `.metallib` compilation.
+  `MTL4CommandQueue` and offline `.metal` → `.metallib` compilation. On
+  32–36 GiB Macs whose GPU working set is tighter than 33 GiB, the engine
+  automatically switches to a staged shard-by-shard GPU packer (plus
+  page-aligned sub-slices for cross-shard tensors + `madvise(MADV_DONTNEED)`)
+  that caps peak boot GPU residency at `~20 GiB`.
 - **Native Metal 4 explicit execution**: Built directly on macOS 27.2.1 Metal 4
   (`MTL4CommandQueue`, `MTL4CommandAllocator` reset per step with zero heap
   churn, `MTL4CommandBuffer`, `MTL4ComputeCommandEncoder`, `MTL4ArgumentTable`
@@ -181,8 +191,9 @@ Compared with commit `265fa21`, the Metal 4 GPU weight-packing, prefill, MoE, ro
 
 ## Scope
 
-- **Rust + native Metal 4**, specialized for Apple M4 Max (`applegpu_g16s`,
-  40 GPU cores, 64 GiB unified memory). Portability is not a goal.
+- **Rust + native Metal 4**, running on any Apple Silicon Mac with Metal 4+,
+  Apple GPU Family 9+ (M3/M4/M5+), and enough GPU working-set memory (tuned on
+  Apple M4 Max `applegpu_g16s`, 40 GPU cores, 64 GiB unified memory).
 - **Strict 16-bit KV precision & 128k context floor**: preserve full unquantized
   `bfloat16` KV cache at `131,072`–`262,144` context while pushing unified memory
   bandwidth toward the 546 GB/s hardware roofline.
@@ -221,19 +232,17 @@ cycle receipts.
 
 ## Hardware and prerequisites
 
-This repository targets **only this exact machine**:
+`studio` runs natively on **any Apple Silicon Mac** that satisfies three runtime capability checks (no hardcoded Mac model ID):
 
-| Component | Fixed hardware |
-| --- | --- |
-| Machine Model | Apple Mac Studio (`Mac16,9`) — enforced at runtime |
-| CPU | Apple M4 Max — 16 cores (12P + 4E) |
-| GPU | Apple M4 Max — 40 GPU cores (`applegpu_g16s`), `simdgroup_matrix` |
-| Unified Memory | 64 GiB (`68,719,476,736` bytes) @ 546 GB/s peak bandwidth |
-| GPU Working Set | `~51.84 GiB` (`55,662,788,608` bytes default; `iogpu.wired_limit_mb` up to `56320`) |
-| Max Single Buffer | `~38.88 GiB` (`41,747,087,360` bytes) |
-| OS & Graphics API | macOS 27.2.1 (`26B131`), Metal 4 API (`MTL4*`, `MTLResidencySet`) |
-| Toolchain | Rust `1.100.0` (edition 2024), `xcrun metal` (`32023.922`), `xcrun metallib` |
-| Reference Oracle | Local `.venv` (`mlx-lm 0.32.2` / `mlx 0.32.5`) |
+| Requirement | Runtime Check | Notes |
+| --- | --- | --- |
+| **Apple Silicon Unified Memory** | `device.hasUnifiedMemory` | Zero-copy unified CPU/GPU arena |
+| **Metal 4+ API** | `[device newMTL4CommandQueue]` | Requires macOS 26/27+ with Metal 4 (`MTL4*`, `MTLResidencySet`) |
+| **Apple GPU Family 9+** | `[device supportsFamily:MTLGPUFamilyApple9]` | Apple **M3 / M4 / M5+** (cumulative in Metal; required for native `bfloat16` `simdgroup_matrix` kernels; M1/M2 lack Apple9) |
+| **GPU Working-Set Fit** | `weights + BF16 KV + scratch <= device.recommendedMaxWorkingSetSize` | `Qwen3-Coder-30B-A3B` needs `~28.25 GiB` @ 128k BF16 KV (**48 GiB+ Mac**), or `~19–25 GiB` @ 32k–104k BF16 KV (**32–36 GiB M3/M4/M5 MacBook Air/Pro**; auto-sized if `--max-seq-len` omitted, with automatic ~20 GiB staged GPU boot packing) |
+| **Toolchain** | Rust (edition 2024), `xcrun metal`, `xcrun metallib` | Compiles `.metal` shaders offline at build time |
+
+Reference machine used for all benchmark measurements in this repo: **Apple Mac Studio (`Mac16,9`)**, M4 Max (16 CPU cores, 40 GPU cores `applegpu_g16s`), 64 GiB unified memory @ 546 GB/s (`recommendedMaxWorkingSetSize ≈ 51.84 GiB`, max single buffer `~38.88 GiB`), macOS 27.2.1 (`26B131`), Rust `1.100.0`, reference oracle `.venv` (`mlx-lm 0.32.2` / `mlx 0.32.5`).
 
 Hardware selection and tuning belong in engine code, not user configuration. Do
 not introduce GPU selectors, hardware profiles, fallback backends, or runtime
@@ -309,7 +318,8 @@ cargo build --release
 ```
 
 Start the OpenAI-compatible HTTP/SSE server (default `127.0.0.1:8080`, strict
-16-bit BF16 KV @ `131,072` context floor):
+16-bit BF16 KV defaulting to `131,072` context on 48 GiB+ Macs or auto-sizing
+to GPU working-set memory on 32–36 GiB Macs):
 
 ```bash
 ./target/release/studio serve --port 8080
@@ -351,6 +361,6 @@ Supported HTTP endpoints:
 | `./target/release/studio parity` / `parity --batch` | Verify `44/44` single-stream and `33/33` `C=3` paged-batch golden logit parity against MLX |
 | `./target/release/studio profile` / `profile --batch` | Inspect per-kernel `MTL4CounterHeap` GPU timestamps & bandwidth breakdown |
 | `./target/release/studio bench [--tokens 256] [--max-seq-len 131072]` | Measure raw single-stream Metal 4 decode TPS & roofline bandwidth |
-| `./target/release/studio probe` | Verify `Mac16,9` hardware contract, Metal 4 compute, and streaming memory bandwidth |
+| `./target/release/studio probe` | Verify Metal 4+, Apple GPU Family 9+, GPU working set, Metal 4 compute, and streaming memory bandwidth |
 | `./target/release/studio inspect-model` | Validate `./models/qwen3-coder-30b-a3b-4bit` symlink, shard layout, and 128k/256k BF16 KV budget |
 | `.venv/bin/python benchmarks/mlx_baseline.py` | Re-run the `mlx-lm 0.32.2` reference baseline (`results/baseline-mlx-lm.{json,md}`) |

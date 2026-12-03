@@ -11,7 +11,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 use studio_metal::draft::QD_DEFAULT_MAX_SEQ_LEN;
-use studio_metal::{BandwidthProbe, Dequant4Probe, DeviceInfo, Metal4Runtime, VecAddProbe};
+use studio_metal::qwen3::{
+    Q3_KV_BYTES_PER_TOKEN, Q3_SCRATCH_OVERHEAD_BYTES, q3_kv_bytes_for_seq_len,
+};
+use studio_metal::{
+    BandwidthProbe, Dequant4Probe, DeviceInfo, Metal4Runtime, VecAddProbe, require_metal4_apple9,
+};
 use studio_model::{MAX_CONTEXT_SUPPORTED, MIN_CONTEXT_FLOOR, Qwen3MappedCheckpoint};
 use studio_serve::chat_template::{ChatMessage, MessageContent, render_qwen3_chat_template};
 use studio_serve::sampler::{SamplingParams, TokenSampler};
@@ -62,7 +67,7 @@ fn main() -> Result<()> {
         }
         "bench" => {
             let decode_tokens = parse_usize_flag(&args, "--tokens").unwrap_or(256);
-            let max_seq_len = parse_usize_flag(&args, "--max-seq-len").unwrap_or(131_072) as u32;
+            let max_seq_len = resolve_max_seq_len(parse_usize_flag(&args, "--max-seq-len"))?;
             cmd_bench(json_mode, decode_tokens, max_seq_len)
         }
         "generate" => {
@@ -71,13 +76,13 @@ fn main() -> Result<()> {
             let system = parse_string_flag(&args, "--system");
             let max_tokens = parse_usize_flag(&args, "--max-tokens").unwrap_or(256);
             let temperature = parse_f32_flag(&args, "--temperature").unwrap_or(0.0);
-            let max_seq_len = parse_usize_flag(&args, "--max-seq-len").unwrap_or(131_072) as u32;
+            let max_seq_len = resolve_max_seq_len(parse_usize_flag(&args, "--max-seq-len"))?;
             cmd_generate(&prompt, system.as_deref(), max_tokens, temperature, max_seq_len)
         }
         "serve" => {
             let host = parse_string_flag(&args, "--host").unwrap_or_else(|| "127.0.0.1".into());
             let port = parse_usize_flag(&args, "--port").unwrap_or(8080) as u16;
-            let max_seq_len = parse_usize_flag(&args, "--max-seq-len").unwrap_or(MIN_CONTEXT_FLOOR) as u32;
+            let max_seq_len = resolve_max_seq_len(parse_usize_flag(&args, "--max-seq-len"))?;
             cmd_serve(&host, port, max_seq_len)
         }
         "recommend" => {
@@ -156,6 +161,56 @@ fn parse_optional_string_flag(args: &[String], flag: &str) -> Option<String> {
     None
 }
 
+const MIN_RUNNABLE_CONTEXT: usize = 4_096;
+const QWEN3_30B_4BIT_EST_WEIGHTS_BYTES: u64 = 16 * 1024 * 1024 * 1024 + 64 * 1024 * 1024;
+const AUTO_CTX_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Resolves `--max-seq-len`: defaults to 131,072 (128k) whenever it fits inside the host GPU's
+/// `recommendedMaxWorkingSetSize`, and otherwise auto-sizes down (4096-aligned, strict 16-bit BF16 KV)
+/// for smaller-memory Apple9+ Macs (e.g. 32–36 GiB laptops). Explicit overrides allow 4,096..=262,144
+/// and are validated against actual working-set memory before allocation.
+fn resolve_max_seq_len(explicit: Option<usize>) -> Result<u32> {
+    if let Some(n) = explicit {
+        if n < MIN_RUNNABLE_CONTEXT || n > MAX_CONTEXT_SUPPORTED {
+            bail!(
+                "--max-seq-len must be in {}..={} (got {})",
+                MIN_RUNNABLE_CONTEXT,
+                MAX_CONTEXT_SUPPORTED,
+                n
+            );
+        }
+        return Ok(n as u32);
+    }
+
+    let device = require_metal4_apple9()?;
+    let needed_128k = QWEN3_30B_4BIT_EST_WEIGHTS_BYTES
+        + q3_kv_bytes_for_seq_len(MIN_CONTEXT_FLOOR as u32)
+        + Q3_SCRATCH_OVERHEAD_BYTES;
+    if device.recommended_max_working_set_bytes >= needed_128k {
+        return Ok(MIN_CONTEXT_FLOOR as u32);
+    }
+
+    let fixed_bytes =
+        QWEN3_30B_4BIT_EST_WEIGHTS_BYTES + Q3_SCRATCH_OVERHEAD_BYTES + AUTO_CTX_HEADROOM_BYTES;
+    if device.recommended_max_working_set_bytes <= fixed_bytes {
+        // Let load_qwen3_engine report the exact InsufficientWorkingSet breakdown.
+        return Ok(MIN_RUNNABLE_CONTEXT as u32);
+    }
+
+    let avail_kv_bytes = device.recommended_max_working_set_bytes - fixed_bytes;
+    let raw_toks = (avail_kv_bytes / Q3_KV_BYTES_PER_TOKEN) as usize;
+    let aligned_toks = ((raw_toks / 4_096) * 4_096).clamp(MIN_RUNNABLE_CONTEXT, MIN_CONTEXT_FLOOR);
+    eprintln!(
+        "[studio] GPU working set on {} ({}) is {:.2} GiB (< {:.2} GiB needed for 128k BF16 KV); auto-sizing default --max-seq-len to {} (strict 16-bit bfloat16 KV)",
+        device.device_name,
+        device.hw_model,
+        device.recommended_max_working_set_gib,
+        needed_128k as f64 / (1024.0 * 1024.0 * 1024.0),
+        aligned_toks
+    );
+    Ok(aligned_toks as u32)
+}
+
 fn cmd_probe(json_mode: bool) -> Result<()> {
     let mut rt = Metal4Runtime::new()?;
     let device = rt.device_info()?;
@@ -188,13 +243,14 @@ fn cmd_probe(json_mode: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!(
-            "Metal 4 Device: {} ({}) on {} | working set: {:.2} GiB | unified={} metal4={}",
+            "Metal 4 Device: {} ({}) on {} | working set: {:.2} GiB | unified={} metal4={} apple9={}",
             report.device.device_name,
             report.device.architecture_name,
             report.device.hw_model,
             report.device.recommended_max_working_set_gib,
             report.device.has_unified_memory,
-            report.device.supports_metal4
+            report.device.supports_metal4,
+            report.device.supports_apple_gpu_family9
         );
         println!(
             "  vec_add (1M f32):        PASS | gpu={:.3} ms wall={:.3} ms | counter_ticks={} | max_err={:.2e}",
@@ -586,15 +642,18 @@ fn cmd_generate(
 }
 
 fn cmd_serve(host: &str, port: u16, max_seq_len: u32) -> Result<()> {
-    if (max_seq_len as usize) < MIN_CONTEXT_FLOOR || (max_seq_len as usize) > MAX_CONTEXT_SUPPORTED
+    if (max_seq_len as usize) < MIN_RUNNABLE_CONTEXT
+        || (max_seq_len as usize) > MAX_CONTEXT_SUPPORTED
     {
         bail!(
-            "--max-seq-len must be in {}..={} (got {}); strict 128k context floor enforced",
-            MIN_CONTEXT_FLOOR,
+            "--max-seq-len must be in {}..={} (got {})",
+            MIN_RUNNABLE_CONTEXT,
             MAX_CONTEXT_SUPPORTED,
             max_seq_len
         );
     }
+
+    let device = require_metal4_apple9()?;
 
     let cwd = env::current_dir()?;
     let ckpt = Qwen3MappedCheckpoint::open_from_repo_root(Path::new(&cwd))?;
@@ -621,7 +680,8 @@ fn cmd_serve(host: &str, port: u16, max_seq_len: u32) -> Result<()> {
         ),
         None => (
             None,
-            "disabled (optional symlink ./models/qwen3-0.6b-4bit not present)".to_string(),
+            "disabled (optional symlink ./models/qwen3-0.6b-4bit not present or skipped for memory)"
+                .to_string(),
         ),
     };
 
@@ -630,9 +690,13 @@ fn cmd_serve(host: &str, port: u16, max_seq_len: u32) -> Result<()> {
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
 
     eprintln!(
-        "[studio serve] Mac16,9 Metal 4 engine ready in {:.2}s (pack={:.0} ms)",
+        "[studio serve] {} ({}, {}) Metal 4 engine ready in {:.2}s (pack={:.0} ms | working set: {:.2} GiB)",
+        device.device_name,
+        device.hw_model,
+        device.architecture_name,
         timings.total_cold_load_ms / 1000.0,
-        timings.parallel_pack_ms
+        timings.parallel_pack_ms,
+        device.recommended_max_working_set_gib
     );
     eprintln!(
         "[studio serve] Model: {SERVED_MODEL_ID} (snapshot {snapshot}) | KV: strict 16-bit bfloat16 ({num_blocks} x 16-tok blocks = {max_seq_len} ctx)"
@@ -647,6 +711,8 @@ fn cmd_serve(host: &str, port: u16, max_seq_len: u32) -> Result<()> {
         tokenizer,
         model_snapshot: snapshot,
         max_seq_len,
+        hardware_model: device.hw_model,
+        gpu_name: device.device_name,
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread()

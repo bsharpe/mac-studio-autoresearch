@@ -1,10 +1,10 @@
-# AGENTS.md — Mac Studio (`Mac16,9`) Autoresearch LLM Inference Engine
+# AGENTS.md — Apple Silicon Metal 4 Autoresearch LLM Inference Engine
 
 ## Mission
 
-Build and autonomously optimize a zero-config, single-machine **Rust + custom Metal 4** LLM inference engine exclusively for this **Mac Studio (`Mac16,9`)**.
+Build and autonomously optimize a zero-config **Rust + custom Metal 4** LLM inference engine for Apple Silicon Macs meeting the Metal 4 + Apple GPU Family 9+ capability contract (tuned and benchmarked on our **Mac Studio `Mac16,9`**, M4 Max 64 GiB).
 
-**No hardware configuration, no portability layer, no alternate-machine support.**
+**No user-facing hardware configuration files or multi-backend portability layers.** Enforce capabilities directly at runtime: **Metal 4+ + Apple GPU Family 9+ (M3/M4/M5+) + GPU working-set memory fit**.
 
 Optimize two co-equal targets without sacrificing correctness, numerical quality, or OpenAI API compatibility:
 1. **Single-stream interactive latency:** decode TPS, inter-token latency (ITL), and warm-prefix TTFT.
@@ -12,18 +12,17 @@ Optimize two co-equal targets without sacrificing correctness, numerical quality
 
 ---
 
-## Fixed Hardware Contract (`Mac16,9` — Mac Studio)
+## Hardware Capability Contract & Reference Machine (`Mac16,9`)
 
-| Component | Verified Contract |
+| Component | Runtime Requirement / Reference Machine (`Mac16,9`) |
 | :--- | :--- |
-| **Machine Model** | `Mac16,9` (Mac Studio) — enforced at runtime; reject mismatched hardware |
-| **SoC / CPU** | Apple M4 Max — 16 CPU cores (12P + 4E) |
-| **GPU** | Apple M4 Max — **40 GPU cores** (`applegpu_g16s`), `simdgroup_matrix` |
-| **Unified Memory** | **64 GiB** (`68,719,476,736` bytes) @ **546 GB/s** peak bandwidth |
-| **GPU Working Set** | `maxRecommendedWorkingSetSize ≈ 51.84 GiB` (`55,662,788,608` bytes default on macOS 27.2.1; `iogpu.wired_limit_mb` may be raised up to `56320` if needed) |
-| **Max Single Buffer** | `~38.88 GiB` (`41,747,087,360` bytes) |
-| **OS & Graphics API** | macOS 27.2.1 (`26B131`), **Metal 4 API** (`MTL4CommandQueue`, `MTL4CommandAllocator`, `MTL4CommandBuffer`, `MTL4ComputeCommandEncoder`, `MTL4ArgumentTable`, `MTL4CounterHeap`, `MTLResidencySet`) |
-| **Toolchain** | Rust `1.100.0` (edition 2024), `xcrun metal` (`32023.922` / `air64-apple-darwin27.2.0`), `xcrun metallib`, `xcrun xctrace` (`Metal System Trace`) |
+| **Runtime Capability Gate** | Apple Silicon unified memory + **Metal 4+** (`newMTL4CommandQueue`) + **Apple GPU Family 9+** (`MTLGPUFamilyApple9`, M3/M4/M5+ for native `bfloat16` `simdgroup_matrix`) + **GPU working-set fit** (`recommendedMaxWorkingSetSize`) |
+| **Reference Machine** | `Mac16,9` (Mac Studio) — Apple M4 Max (16 CPU cores, **40 GPU cores** `applegpu_g16s`) |
+| **Reference Unified Memory** | **64 GiB** (`68,719,476,736` bytes) @ **546 GB/s** peak bandwidth |
+| **Reference GPU Working Set** | `maxRecommendedWorkingSetSize ≈ 51.84 GiB` (`55,662,788,608` bytes default on macOS 27.2.1; `iogpu.wired_limit_mb` may be raised up to `56320` if needed) |
+| **Reference Max Single Buffer** | `~38.88 GiB` (`41,747,087,360` bytes) |
+| **OS & Graphics API** | macOS 26/27+, **Metal 4 API** (`MTL4CommandQueue`, `MTL4CommandAllocator`, `MTL4CommandBuffer`, `MTL4ComputeCommandEncoder`, `MTL4ArgumentTable`, `MTL4CounterHeap`, `MTLResidencySet`) |
+| **Toolchain** | Rust `1.100.0` (edition 2024), `xcrun metal`, `xcrun metallib`, `xcrun xctrace` (`Metal System Trace`) |
 | **Reference Oracle** | Local `.venv` (`mlx-lm 0.32.2` / `mlx 0.32.5`) |
 
 ---

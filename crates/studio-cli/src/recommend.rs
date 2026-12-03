@@ -1,7 +1,7 @@
 use anyhow::{Result, bail};
 use serde::Serialize;
 use std::process::Command;
-use studio_metal::EXPECTED_HW_MODEL;
+use studio_metal::REFERENCE_HW_MODEL;
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
@@ -46,6 +46,7 @@ pub struct HostMacSpec {
     pub usable_budget_gib: f64,
     pub estimated_bandwidth_gbps: f64,
     pub supports_metal4: bool,
+    pub supports_apple_gpu_family9: bool,
     pub is_native_studio_host: bool,
     pub simulated: bool,
     pub wired_limit_mb: u64,
@@ -75,7 +76,7 @@ struct CatalogModel {
     scratch_gib: f64,
     /// Relative capability score (0..100) for ranking within memory budget.
     quality_score: u32,
-    supports_studio_mac16_9: bool,
+    supports_studio_native: bool,
     measured_studio_tps: Option<f64>,
     notes: &'static str,
 }
@@ -96,7 +97,7 @@ const CATALOG: &[CatalogModel] = &[
         max_native_ctx: 262_144,
         scratch_gib: 2.0,
         quality_score: 99,
-        supports_studio_mac16_9: false,
+        supports_studio_native: false,
         measured_studio_tps: None,
         notes: "Frontier open coding MoE for 512 GiB Mac Studio Ultra",
     },
@@ -115,7 +116,7 @@ const CATALOG: &[CatalogModel] = &[
         max_native_ctx: 131_072,
         scratch_gib: 2.0,
         quality_score: 98,
-        supports_studio_mac16_9: false,
+        supports_studio_native: false,
         measured_studio_tps: None,
         notes: "Frontier general/coding MLA MoE with ultra-compact KV (512 GiB Ultra)",
     },
@@ -134,7 +135,7 @@ const CATALOG: &[CatalogModel] = &[
         max_native_ctx: 262_144,
         scratch_gib: 1.5,
         quality_score: 95,
-        supports_studio_mac16_9: false,
+        supports_studio_native: false,
         measured_studio_tps: None,
         notes: "Flagship large MoE for 192–256 GiB Macs",
     },
@@ -153,7 +154,7 @@ const CATALOG: &[CatalogModel] = &[
         max_native_ctx: 131_072,
         scratch_gib: 1.0,
         quality_score: 90,
-        supports_studio_mac16_9: false,
+        supports_studio_native: false,
         measured_studio_tps: None,
         notes: "Strong 106B/12B agentic coding MoE for 128 GiB Macs",
     },
@@ -172,7 +173,7 @@ const CATALOG: &[CatalogModel] = &[
         max_native_ctx: 262_144,
         scratch_gib: 0.75,
         quality_score: 89,
-        supports_studio_mac16_9: false,
+        supports_studio_native: false,
         measured_studio_tps: None,
         notes: "Ultra-fast sparse MoE with tiny hybrid KV footprint (96–128 GiB Macs)",
     },
@@ -191,7 +192,7 @@ const CATALOG: &[CatalogModel] = &[
         max_native_ctx: 131_072,
         scratch_gib: 0.75,
         quality_score: 84,
-        supports_studio_mac16_9: false,
+        supports_studio_native: false,
         measured_studio_tps: None,
         notes: "Strong dense 70B generalist (needs 96–128 GiB for full 128k BF16 KV)",
     },
@@ -210,7 +211,7 @@ const CATALOG: &[CatalogModel] = &[
         max_native_ctx: 262_144,
         scratch_gib: 0.5,
         quality_score: 86,
-        supports_studio_mac16_9: false,
+        supports_studio_native: false,
         measured_studio_tps: None,
         notes: "Higher-precision 8-bit Qwen3-Coder MoE (fits 128k BF16 KV on 64 GiB+)",
     },
@@ -229,9 +230,9 @@ const CATALOG: &[CatalogModel] = &[
         max_native_ctx: 262_144,
         scratch_gib: 0.13,
         quality_score: 85,
-        supports_studio_mac16_9: true,
-        measured_studio_tps: Some(201.3),
-        notes: "Native Metal 4 engine target on Mac16,9 (201 tok/s, 128k–256k BF16 KV)",
+        supports_studio_native: true,
+        measured_studio_tps: Some(207.5),
+        notes: "Native Metal 4 engine target on any Metal 4 + Apple9+ Mac (207.5 tok/s on M4 Max, up to 418.5 tok/s w/ PLD)",
     },
     CatalogModel {
         id: "qwen3-32b-4bit",
@@ -248,7 +249,7 @@ const CATALOG: &[CatalogModel] = &[
         max_native_ctx: 131_072,
         scratch_gib: 0.5,
         quality_score: 82,
-        supports_studio_mac16_9: false,
+        supports_studio_native: false,
         measured_studio_tps: None,
         notes: "Strong dense 32B reasoner (large 256 KiB/tok BF16 KV; fits 64k on 48–64 GiB)",
     },
@@ -267,7 +268,7 @@ const CATALOG: &[CatalogModel] = &[
         max_native_ctx: 131_072,
         scratch_gib: 0.5,
         quality_score: 81,
-        supports_studio_mac16_9: false,
+        supports_studio_native: false,
         measured_studio_tps: None,
         notes: "Proven dense 32B coding model (large 256 KiB/tok BF16 KV)",
     },
@@ -286,7 +287,7 @@ const CATALOG: &[CatalogModel] = &[
         max_native_ctx: 131_072,
         scratch_gib: 0.3,
         quality_score: 74,
-        supports_studio_mac16_9: false,
+        supports_studio_native: false,
         measured_studio_tps: None,
         notes: "Balanced dense 14B model for 24–36 GiB Macs",
     },
@@ -305,7 +306,7 @@ const CATALOG: &[CatalogModel] = &[
         max_native_ctx: 131_072,
         scratch_gib: 0.3,
         quality_score: 73,
-        supports_studio_mac16_9: false,
+        supports_studio_native: false,
         measured_studio_tps: None,
         notes: "Solid mid-size coding model for 24–36 GiB Macs",
     },
@@ -324,7 +325,7 @@ const CATALOG: &[CatalogModel] = &[
         max_native_ctx: 131_072,
         scratch_gib: 0.2,
         quality_score: 66,
-        supports_studio_mac16_9: false,
+        supports_studio_native: false,
         measured_studio_tps: None,
         notes: "Compact general/reasoning model for 16 GiB Macs",
     },
@@ -343,7 +344,7 @@ const CATALOG: &[CatalogModel] = &[
         max_native_ctx: 131_072,
         scratch_gib: 0.2,
         quality_score: 65,
-        supports_studio_mac16_9: false,
+        supports_studio_native: false,
         measured_studio_tps: None,
         notes: "Fast 7B coding model with lean 56 KiB/tok KV (fits 128k on 16–24 GiB Macs)",
     },
@@ -431,22 +432,30 @@ fn read_sysctl(key: &str) -> Option<String> {
 
 fn estimate_apple_silicon_bandwidth_gbps(chip_or_gpu: &str, ram_gib: f64) -> f64 {
     let s = chip_or_gpu.to_ascii_lowercase();
-    if s.contains("m3 ultra") {
+    if s.contains("m5 ultra") {
+        1228.0
+    } else if s.contains("m3 ultra") {
         819.0
     } else if s.contains("m2 ultra") || s.contains("m1 ultra") {
         800.0
+    } else if s.contains("m5 max") {
+        if ram_gib >= 48.0 { 614.0 } else { 460.0 }
     } else if s.contains("m4 max") {
         if ram_gib >= 48.0 { 546.0 } else { 410.0 }
     } else if s.contains("m3 max") {
         if ram_gib >= 48.0 { 400.0 } else { 300.0 }
     } else if s.contains("m2 max") || s.contains("m1 max") {
         400.0
+    } else if s.contains("m5 pro") {
+        307.0
     } else if s.contains("m4 pro") {
         273.0
     } else if s.contains("m2 pro") || s.contains("m1 pro") {
         200.0
     } else if s.contains("m3 pro") {
         150.0
+    } else if s.contains("m5") {
+        153.0
     } else if s.contains("m4") {
         120.0
     } else if s.contains("m3") || s.contains("m2") {
@@ -493,10 +502,11 @@ pub fn detect_host_mac(opts: &RecommendOptions) -> HostMacSpec {
     let simulated = opts.ram_gb_override.is_some();
     let total_unified_memory_gib = opts.ram_gb_override.unwrap_or(real_ram_gib);
 
-    let (gpu_name, gpu_working_set_gib, supports_metal4) = if simulated {
+    let (gpu_name, gpu_working_set_gib, supports_metal4, supports_apple_gpu_family9) = if simulated {
         (
             format!("Simulated Apple Silicon ({:.0} GiB)", total_unified_memory_gib),
             default_macos_working_set_gib(total_unified_memory_gib),
+            true,
             true,
         )
     } else if let Some(ref dev) = metal_probe {
@@ -504,16 +514,18 @@ pub fn detect_host_mac(opts: &RecommendOptions) -> HostMacSpec {
             dev.device_name.clone(),
             dev.recommended_max_working_set_gib,
             dev.supports_metal4,
+            dev.supports_apple_gpu_family9,
         )
     } else {
         (
             chip_name.clone(),
             default_macos_working_set_gib(total_unified_memory_gib),
             false,
+            false,
         )
     };
 
-    let is_native_studio_host = !simulated && hw_model == EXPECTED_HW_MODEL;
+    let is_native_studio_host = supports_metal4 && supports_apple_gpu_family9;
     let estimated_bandwidth_gbps = opts.bw_gbps_override.unwrap_or_else(|| {
         if simulated {
             estimate_apple_silicon_bandwidth_gbps("", total_unified_memory_gib)
@@ -543,6 +555,7 @@ pub fn detect_host_mac(opts: &RecommendOptions) -> HostMacSpec {
         usable_budget_gib,
         estimated_bandwidth_gbps,
         supports_metal4,
+        supports_apple_gpu_family9,
         is_native_studio_host,
         simulated,
         wired_limit_mb,
@@ -580,20 +593,29 @@ pub fn evaluate_catalog(host: &HostMacSpec, opts: &RecommendOptions) -> Vec<Mode
             FitStatus::TooLarge
         };
 
-        let is_native_here = m.supports_studio_mac16_9 && host.is_native_studio_host;
+        let is_native_here = m.supports_studio_native && host.is_native_studio_host;
         let (runtime, runtime_label, est_decode_tps, tps_is_measured, serve_command) =
             if is_native_here {
-                let tps = m.measured_studio_tps.unwrap_or_else(|| {
-                    (host.estimated_bandwidth_gbps * 0.63) / m.active_weights_gb
-                });
+                let use_measured = !host.simulated
+                    && host.hw_model == REFERENCE_HW_MODEL
+                    && m.measured_studio_tps.is_some();
+                let tps = if use_measured {
+                    m.measured_studio_tps.unwrap()
+                } else {
+                    (host.estimated_bandwidth_gbps * 0.65) / m.active_weights_gb
+                };
+                let serve_ctx = match fit_status {
+                    FitStatus::FitsTargetContext => effective_target_ctx,
+                    FitStatus::FitsReducedContext => max_fitting_context.max(4_096),
+                    FitStatus::TooLarge => effective_target_ctx,
+                };
                 (
                     RuntimeKind::StudioNative,
                     "studio serve (Metal 4)".to_string(),
                     tps,
-                    m.measured_studio_tps.is_some(),
+                    use_measured,
                     format!(
-                        "./target/release/studio serve --port 8080 --max-seq-len {}",
-                        effective_target_ctx.max(131_072)
+                        "./target/release/studio serve --port 8080 --max-seq-len {serve_ctx}"
                     ),
                 )
             } else {
@@ -604,8 +626,8 @@ pub fn evaluate_catalog(host: &HostMacSpec, opts: &RecommendOptions) -> Vec<Mode
                     0.68
                 };
                 let tps = (host.estimated_bandwidth_gbps * eff) / m.active_weights_gb;
-                let label = if m.supports_studio_mac16_9 {
-                    "mlx-lm (studio: Mac16,9)".to_string()
+                let label = if m.supports_studio_native {
+                    "mlx-lm (studio: Metal 4 + Apple9+)".to_string()
                 } else {
                     "mlx-lm".to_string()
                 };
@@ -648,7 +670,7 @@ pub fn evaluate_catalog(host: &HostMacSpec, opts: &RecommendOptions) -> Vec<Mode
 
     // Rank order:
     // 1. Fit status (FitsTargetContext > FitsReducedContext > TooLarge)
-    // 2. Native studio serve bonus (+4 quality points when on Mac16,9 so verified 201 tok/s native engine wins ties)
+    // 2. Native studio serve bonus (+4 quality points on Metal 4 + Apple9+ hosts so verified native engine wins ties)
     // 3. Quality score descending
     // 4. Estimated decode TPS descending
     out.sort_by(|a, b| {
@@ -843,14 +865,15 @@ pub fn run_recommend(opts: RecommendOptions) -> Result<()> {
         host.usable_budget_gib
     );
     println!(
-        "  Bandwidth:  ~{:.0} GB/s est. | Target context: {} tokens | Metal 4: {}",
+        "  Bandwidth:  ~{:.0} GB/s est. | Target context: {} tokens | Metal 4: {} | Apple9+: {}",
         host.estimated_bandwidth_gbps,
         fmt_ctx(opts.target_context),
-        if host.supports_metal4 { "yes" } else { "no" }
+        if host.supports_metal4 { "yes" } else { "no" },
+        if host.supports_apple_gpu_family9 { "yes" } else { "no" }
     );
     if !host.is_native_studio_host {
         println!(
-            "  Note:       `studio serve` is specialized for Mac16,9 (64 GiB M4 Max); other Macs are routed to `mlx-lm`."
+            "  Note:       native `studio serve` requires Metal 4+ (macOS 26+) and Apple GPU Family 9+ (M3/M4/M5+); routing this host to `mlx-lm`."
         );
     }
 
@@ -933,7 +956,7 @@ pub fn run_recommend(opts: RecommendOptions) -> Result<()> {
             c.runtime_label
         );
     }
-    println!("  (* = measured on Mac16,9; FIT = full target BF16 KV fits; SHORT = weights fit at reduced BF16 context)");
+    println!("  (* = measured on Mac16,9 M4 Max; FIT = full target BF16 KV fits; SHORT = weights fit at reduced BF16 context)");
 
     if let Some(ref live) = hf_live_results {
         println!();
@@ -988,7 +1011,7 @@ mod tests {
     #[test]
     fn qwen3_coder_bf16_kv_math_matches_exact_contract() {
         let host = HostMacSpec {
-            hw_model: EXPECTED_HW_MODEL.into(),
+            hw_model: REFERENCE_HW_MODEL.into(),
             chip_name: "Apple M4 Max".into(),
             gpu_name: "Apple M4 Max".into(),
             total_unified_memory_gib: 64.0,
@@ -997,6 +1020,7 @@ mod tests {
             usable_budget_gib: 47.84,
             estimated_bandwidth_gbps: 546.0,
             supports_metal4: true,
+            supports_apple_gpu_family9: true,
             is_native_studio_host: true,
             simulated: false,
             wired_limit_mb: 0,
@@ -1011,10 +1035,11 @@ mod tests {
             json_mode: false,
         };
         let evals = evaluate_catalog(&host, &opts);
-        // Top pick on Mac16,9 @ 128k must be native studio Qwen3-Coder-30B-A3B 4-bit!
+        // Top pick on 64 GiB M4 Max @ 128k must be native studio Qwen3-Coder-30B-A3B 4-bit!
         let top = &evals[0];
         assert_eq!(top.id, "qwen3-coder-30b-a3b-4bit");
         assert_eq!(top.runtime, RuntimeKind::StudioNative);
+        assert!(top.tps_is_measured);
         assert_eq!(top.fit_status, FitStatus::FitsTargetContext);
         assert!((top.kv_at_target_ctx_gib - 12.0).abs() < 1e-6);
         assert_eq!(top.max_fitting_context, 262_144);
@@ -1028,6 +1053,28 @@ mod tests {
         let top16 = &evaluate_catalog(&host16, &opts16)[0];
         assert_eq!(top16.fit_status, FitStatus::FitsTargetContext);
         assert!(top16.weights_gib <= 6.0);
+
+        // 36 GiB Metal 4 + Apple9+ Mac @ 128k -> native studio 30B-A3B fits at reduced BF16 ctx with matching command
+        let opts36 = sim_opts(36.0, 131_072);
+        let host36 = detect_host_mac(&opts36);
+        let evals36 = evaluate_catalog(&host36, &opts36);
+        let q30_36 = evals36
+            .iter()
+            .find(|e| e.id == "qwen3-coder-30b-a3b-4bit")
+            .unwrap();
+        assert_eq!(q30_36.runtime, RuntimeKind::StudioNative);
+        assert!(!q30_36.tps_is_measured);
+        assert_eq!(q30_36.fit_status, FitStatus::FitsReducedContext);
+        assert!(q30_36.max_fitting_context >= 32_768 && q30_36.max_fitting_context < 131_072);
+        assert!(q30_36.serve_command.contains(&format!("--max-seq-len {}", q30_36.max_fitting_context)));
+
+        // 48 GiB Metal 4 + Apple9+ Mac @ 128k -> top pick is native studio Qwen3-Coder-30B-A3B at full 128k!
+        let opts48 = sim_opts(48.0, 131_072);
+        let host48 = detect_host_mac(&opts48);
+        let top48 = &evaluate_catalog(&host48, &opts48)[0];
+        assert_eq!(top48.id, "qwen3-coder-30b-a3b-4bit");
+        assert_eq!(top48.runtime, RuntimeKind::StudioNative);
+        assert_eq!(top48.fit_status, FitStatus::FitsTargetContext);
 
         // 128 GiB Mac @ 128k -> should pick a large 80B-106B MoE (GLM-4.5-Air or Qwen3-Next-80B)
         let opts128 = sim_opts(128.0, 131_072);

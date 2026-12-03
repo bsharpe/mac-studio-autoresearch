@@ -167,7 +167,7 @@ async def run_benchmarks() -> dict[str, Any]:
         health = (await client.get(f"{BASE_URL}/health", timeout=10.0)).json()
         models = (await client.get(f"{BASE_URL}/v1/models", timeout=10.0)).json()
         assert health["status"] == "ok", health
-        assert health["hardware"] == "Mac16,9", health
+        assert health.get("hardware"), health
         assert models["data"][0]["id"] == "qwen3-coder-30b-a3b-4bit", models
         print(
             f"      OK: hw={health['hardware']} kv={health['scheduler']['kv_precision']} "
