@@ -43,9 +43,23 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 
 # Run the full bounded verification suite (build, tests, Metal 4 probe, 44/44 parity, 200+ tok/s bench)
 ./scripts/run_test_cycle.sh
+```
 
-# On any Apple Silicon Mac: find the best model that fits your memory + strict 16-bit BF16 KV budget
-./target/release/studio recommend [--ram-gb 64] [--context 128k] [--task coding] [--hf-search qwen3]
+### Find the best model for your Mac (`studio recommend`)
+
+Works on **any Apple Silicon Mac** (16–512 GiB, no `Mac16,9` requirement). It auto-detects unified RAM, Metal `recommendedMaxWorkingSetSize`, and chip memory bandwidth, ranks curated MLX models using exact **strict 16-bit BF16 KV** memory math, clearly labels **`studio serve (Metal 4)`** (on `Mac16,9`) vs **`mlx-lm`**, and optionally searches Hugging Face `mlx-community` live:
+
+```bash
+# Auto-detect this Mac (default 128k strict BF16 KV)
+./target/release/studio recommend
+
+# Plan for another Mac size, context length, or workload (coding | general | all)
+./target/release/studio recommend --ram-gb 16 --context 32k --task coding
+./target/release/studio recommend --ram-gb 128 --task coding
+
+# Include live Hugging Face mlx-community LLM search or machine-readable JSON
+./target/release/studio recommend --hf-search qwen3
+./target/release/studio recommend --json
 ```
 
 ## Measured Performance (`studio serve` vs `mlx-lm` on M4 Max)
