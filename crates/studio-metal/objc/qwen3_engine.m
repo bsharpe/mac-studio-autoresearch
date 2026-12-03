@@ -8,6 +8,9 @@
 #import <string.h>
 #import <time.h>
 
+// The scratch capacity and dispatch limit must agree at every context length.
+static const uint32_t Q3_MAX_DECODE_SPLITS = 64;
+
 static void set_err(char *err_buf, size_t err_buf_len, NSString *msg) {
     if (!err_buf || err_buf_len == 0) return;
     const char *utf8 = msg ? [msg UTF8String] : "unknown Qwen3 Metal 4 error";
@@ -120,9 +123,9 @@ typedef struct {
 @property (nonatomic, strong) id<MTLBuffer> uniformBuf1;    // 128 KiB bump ring (slot 1)
 @property (nonatomic, strong) id<MTLBuffer> identityPageTableBuf; // [num_blocks] u32 = 0..num_blocks-1
 @property (nonatomic, strong) id<MTLBuffer> customPageTableBuf;   // [num_blocks] u32 for paged C=1
-@property (nonatomic, strong) id<MTLBuffer> splitMBuf;      // [32 * 32] f32
-@property (nonatomic, strong) id<MTLBuffer> splitLBuf;      // [32 * 32] f32
-@property (nonatomic, strong) id<MTLBuffer> splitOBuf;      // [32 * 32 * 128] f32
+@property (nonatomic, strong) id<MTLBuffer> splitMBuf;      // [32 * Q3_MAX_DECODE_SPLITS] f32
+@property (nonatomic, strong) id<MTLBuffer> splitLBuf;      // [32 * Q3_MAX_DECODE_SPLITS] f32
+@property (nonatomic, strong) id<MTLBuffer> splitOBuf;      // [32 * Q3_MAX_DECODE_SPLITS * 128] f32
 
 // Batched prefill / concurrent decode scratch buffers (~28 MiB total, zero alloc per step)
 @property (nonatomic, strong) id<MTLBuffer> batchTokenIdsBuf;     // [128] u32
@@ -363,9 +366,9 @@ StudioQwen3Engine *studio_qwen3_engine_create(
         id<MTLBuffer> custom_pt_buf = [device newBufferWithLength:(size_t)num_blocks * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         uint32_t *id_pt = (uint32_t *)id_pt_buf.contents;
         for (uint32_t b = 0; b < num_blocks; ++b) id_pt[b] = b;
-        id<MTLBuffer> split_m_buf = [device newBufferWithLength:32u * 32u * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> split_l_buf = [device newBufferWithLength:32u * 32u * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> split_o_buf = [device newBufferWithLength:32u * 32u * 128u * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> split_m_buf = [device newBufferWithLength:32u * Q3_MAX_DECODE_SPLITS * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> split_l_buf = [device newBufferWithLength:32u * Q3_MAX_DECODE_SPLITS * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> split_o_buf = [device newBufferWithLength:32u * Q3_MAX_DECODE_SPLITS * 128u * sizeof(float) options:MTLResourceStorageModeShared];
 
         // Batched prefill / concurrent decode buffers
         id<MTLBuffer> b_tok_buf = [device newBufferWithLength:Q3_MAX_BATCH_TOKENS * sizeof(uint32_t) options:MTLResourceStorageModeShared];
@@ -718,7 +721,7 @@ static NSUInteger encode_forward_into_slot(
         //        Use single-dispatch 32-TG kernel for pos < 512 (202+ tok/s!), and 8x-DRAM-saving
         //        GQA-grouped Split-KV FlashDecoding for long context (pos >= 512, e.g. 32k!).
         uint32_t num_splits = (pos >= 512u) ? ((pos + 255u) / 256u) : 1u;
-        if (num_splits > 32u) num_splits = 32u;
+        if (num_splits > Q3_MAX_DECODE_SPLITS) num_splits = Q3_MAX_DECODE_SPLITS;
         AttnParams attn_p = {
             .pos = pos,
             .layer_idx = l,

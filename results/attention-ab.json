@@ -1,0 +1,748 @@
+{
+  "base_revision": "4703040af47cbb6e4af14ad1e012c0ec8902ef81",
+  "model_snapshot": "604160511eb5f82a34195958438deb4a3005153e",
+  "hardware": "Mac16,9",
+  "kv_precision": "bfloat16 (strict 16-bit unquantized)",
+  "serving_context_capacity": 131072,
+  "is_real_model": true,
+  "build_sha256": {
+    "decode64": "69af79b553629827e26b4ca17c4704c6ae5cd33cdcbd8e00454000b1654b1b44",
+    "prefill16": "046b06ce52a3c34174d472f586431c0f4fe84d30a6c8f6ae31a5ae28462783d1",
+    "prefill2": "df9be38efedfe12a5675ff2393a7a8d19a408ddf0916b01d1d96f9ff3e832f1b",
+    "prefill4": "e99c29c14d60ea3ec0ca2503903e2e28c9d1bfef769870e812688382ba8a696f",
+    "prefill8": "996f5aaf7f6db4e707b94c74de54c4fcd48c0e72b430b2df47a3675140510885",
+    "sharedgrid": "bf2f9781e3ce42083fbdc732ae3a01cf54dcaffe00a2b626431e071ced2f38d7",
+    "stagedkv": "6ae76042ec97caa18d8a3a0d0bc375436de78454920b25dd307dc16d14bdff4b",
+    "control": "9a300454cd151a8340d812c96affd97d46ceea0de4f521a09b6e7096ba3e1cc2",
+    "stage64": "9e37b3300a5c8d095455ea4459b1897bef458155c40487da5e195b7df4c46593",
+    "stageonly": "10c2e770654061b59e21f479aef94fbe974fad892a2f9c7266489655e8fb7bea"
+  },
+  "builds": {
+    "control": "Unmodified engine. All live runs use the corrected cold benchmark.",
+    "prefill2": "Control plus 2 KV splits for chunks larger than 32 tokens at max_pos >= 2048 and sufficient scratch.",
+    "prefill4": "Same, 4 splits.",
+    "prefill8": "Same, 8 splits.",
+    "prefill16": "Same, 16 splits.",
+    "decode64": "prefill16 plus 64 maximum splits for single-stream decode.",
+    "sharedgrid": "decode64 plus stream-adjacent decode threadgroups. Reverted.",
+    "stagedkv": "decode64 plus simultaneous K/V staging and two fewer threadgroup barriers per 16-token block.",
+    "stageonly": "Control plus simultaneous K/V staging; original reduction order.",
+    "stage64": "stageonly plus 64 maximum splits for single-stream decode."
+  },
+  "cycles": {
+    "decode64": "cycle-20261202-183511.json",
+    "prefill16": "cycle-20261202-183422.json",
+    "prefill2": "cycle-20261202-183002.json",
+    "prefill4": "cycle-20261202-182923.json",
+    "prefill8": "cycle-20261202-183037.json",
+    "sharedgrid": "cycle-20261202-183559.json",
+    "stagedkv": "cycle-20261202-183654.json",
+    "control": "cycle-20261202-182344.json",
+    "stage64": "cycle-20261202-185525.json",
+    "stageonly": "cycle-20261202-185432.json"
+  },
+  "serving_command": ".venv/bin/python benchmarks/studio_serve_bench.py",
+  "serving_method": "Serialized fresh servers, identical workloads and cold-cache assertions. First four runs used control/combined/combined/control order. Follow-up isolated builds were each tested against the control completion hashes; run order and timestamps are recorded.",
+  "serving_runs_in_order": [
+    {
+      "build": "control",
+      "timestamp_utc": "2026-12-03T01:29:08.062245+00:00",
+      "cold_prompt_tokens": 32768,
+      "cold_cached_tokens": 0,
+      "cold_ttft_ms": 108142.62,
+      "cold_prefill_tps": 303.0,
+      "warm_delta_tokens": 29,
+      "warm_ttft_ms": 214.05,
+      "long_decode_tps": 65.2,
+      "short_decode_tps": 190.0,
+      "c4_warm_aggregate_e2e_tps": 190.5,
+      "coding_correctness": {
+        "passed": 6,
+        "total": 6,
+        "ok": true,
+        "error": null
+      },
+      "tool_calling_passed": true
+    },
+    {
+      "build": "stagedkv",
+      "timestamp_utc": "2026-12-03T01:39:40.203542+00:00",
+      "cold_prompt_tokens": 32768,
+      "cold_cached_tokens": 0,
+      "cold_ttft_ms": 90752.61,
+      "cold_prefill_tps": 361.1,
+      "warm_delta_tokens": 29,
+      "warm_ttft_ms": 200.54,
+      "long_decode_tps": 68.3,
+      "short_decode_tps": 194.5,
+      "c4_warm_aggregate_e2e_tps": 191.8,
+      "coding_correctness": {
+        "passed": 6,
+        "total": 6,
+        "ok": true,
+        "error": null
+      },
+      "tool_calling_passed": true
+    },
+    {
+      "build": "stagedkv",
+      "timestamp_utc": "2026-12-03T01:48:57.642225+00:00",
+      "cold_prompt_tokens": 32768,
+      "cold_cached_tokens": 0,
+      "cold_ttft_ms": 91920.62,
+      "cold_prefill_tps": 356.5,
+      "warm_delta_tokens": 29,
+      "warm_ttft_ms": 201.58,
+      "long_decode_tps": 69.0,
+      "short_decode_tps": 195.2,
+      "c4_warm_aggregate_e2e_tps": 188.2,
+      "coding_correctness": {
+        "passed": 6,
+        "total": 6,
+        "ok": true,
+        "error": null
+      },
+      "tool_calling_passed": true
+    },
+    {
+      "build": "control",
+      "timestamp_utc": "2026-12-03T01:51:12.388121+00:00",
+      "cold_prompt_tokens": 32768,
+      "cold_cached_tokens": 0,
+      "cold_ttft_ms": 108662.97,
+      "cold_prefill_tps": 301.6,
+      "warm_delta_tokens": 29,
+      "warm_ttft_ms": 223.24,
+      "long_decode_tps": 65.1,
+      "short_decode_tps": 198.0,
+      "c4_warm_aggregate_e2e_tps": 187.9,
+      "coding_correctness": {
+        "passed": 6,
+        "total": 6,
+        "ok": true,
+        "error": null
+      },
+      "tool_calling_passed": true
+    },
+    {
+      "build": "stage64",
+      "timestamp_utc": "2026-12-03T01:58:28.799088+00:00",
+      "cold_prompt_tokens": 32768,
+      "cold_cached_tokens": 0,
+      "cold_ttft_ms": 104039.55,
+      "cold_prefill_tps": 315.0,
+      "warm_delta_tokens": 29,
+      "warm_ttft_ms": 204.91,
+      "long_decode_tps": 68.9,
+      "short_decode_tps": 171.6,
+      "c4_warm_aggregate_e2e_tps": 190.3,
+      "coding_correctness": {
+        "passed": 6,
+        "total": 6,
+        "ok": true,
+        "error": null
+      },
+      "tool_calling_passed": true
+    },
+    {
+      "build": "stage64",
+      "timestamp_utc": "2026-12-03T02:00:39.580263+00:00",
+      "cold_prompt_tokens": 32768,
+      "cold_cached_tokens": 0,
+      "cold_ttft_ms": 104141.97,
+      "cold_prefill_tps": 314.6,
+      "warm_delta_tokens": 29,
+      "warm_ttft_ms": 202.79,
+      "long_decode_tps": 70.0,
+      "short_decode_tps": 200.2,
+      "c4_warm_aggregate_e2e_tps": 190.9,
+      "coding_correctness": {
+        "passed": 6,
+        "total": 6,
+        "ok": true,
+        "error": null
+      },
+      "tool_calling_passed": true
+    }
+  ],
+  "long_greedy_text_checksums": {
+    "control": {
+      "32768": {
+        "sha256": "75ddc997c165baaf72075dc2c55ad8a63b70d0ac05b883d5dc91eeaa1b11da04",
+        "tokens": 1
+      },
+      "32797": {
+        "sha256": "4b83034aa9ad54a2a7d72e5a5b6a80d6068a0d494bf3c7356ff265cf22cd52c6",
+        "tokens": 128
+      }
+    },
+    "stagedkv": {
+      "32768": {
+        "sha256": "75ddc997c165baaf72075dc2c55ad8a63b70d0ac05b883d5dc91eeaa1b11da04",
+        "tokens": 1
+      },
+      "32797": {
+        "sha256": "7e7f9b5b72835a3aeb7685129d274edeb364b536d1c7aa1516e0f4ded96f762a",
+        "tokens": 128
+      }
+    },
+    "stage64-live1": {
+      "32768": {
+        "sha256": "75ddc997c165baaf72075dc2c55ad8a63b70d0ac05b883d5dc91eeaa1b11da04",
+        "tokens": 1
+      },
+      "32797": {
+        "sha256": "4b83034aa9ad54a2a7d72e5a5b6a80d6068a0d494bf3c7356ff265cf22cd52c6",
+        "tokens": 128
+      }
+    },
+    "stage64-live2": {
+      "32768": {
+        "sha256": "75ddc997c165baaf72075dc2c55ad8a63b70d0ac05b883d5dc91eeaa1b11da04",
+        "tokens": 1
+      },
+      "32797": {
+        "sha256": "4b83034aa9ad54a2a7d72e5a5b6a80d6068a0d494bf3c7356ff265cf22cd52c6",
+        "tokens": 128
+      }
+    }
+  },
+  "profile_command": "target/release/studio profile --batch",
+  "profile_method": "MTL4CounterHeap stage timing on real weights and synthetic positions. The retained control-0 and control-3 samples bracket stage64-1 and stage64-2. Individual intermediate results identify the split-count sweep and isolated K/V staging.",
+  "profile_samples": {
+    "control-0": {
+      "Prefill B=128 @ 4k": {
+        "total_ms": 210.79,
+        "attention_ms": 76.79
+      },
+      "Prefill B=128 @ 16k": {
+        "total_ms": 432.81,
+        "attention_ms": 299.54
+      },
+      "Warm Delta B=29 @ 32k": {
+        "total_ms": 190.11,
+        "attention_ms": 146.64
+      },
+      "Decode C=4 @ 4k": {
+        "total_ms": 21.94,
+        "attention_ms": 5.32
+      },
+      "Decode C=1 @ 32k": {
+        "total_ms": 16.72,
+        "attention_ms": 10.72
+      }
+    },
+    "control-3": {
+      "Prefill B=128 @ 4k": {
+        "total_ms": 210.79,
+        "attention_ms": 76.86
+      },
+      "Prefill B=128 @ 16k": {
+        "total_ms": 432.07,
+        "attention_ms": 299.14
+      },
+      "Warm Delta B=29 @ 32k": {
+        "total_ms": 189.3,
+        "attention_ms": 146.22
+      },
+      "Decode C=4 @ 4k": {
+        "total_ms": 20.7,
+        "attention_ms": 5.04
+      },
+      "Decode C=1 @ 32k": {
+        "total_ms": 16.33,
+        "attention_ms": 10.62
+      }
+    },
+    "decode64-1": {
+      "Prefill B=128 @ 4k": {
+        "total_ms": 197.84,
+        "attention_ms": 67.2
+      },
+      "Prefill B=128 @ 16k": {
+        "total_ms": 379.95,
+        "attention_ms": 249.07
+      },
+      "Warm Delta B=29 @ 32k": {
+        "total_ms": 187.39,
+        "attention_ms": 144.21
+      },
+      "Decode C=4 @ 4k": {
+        "total_ms": 21.07,
+        "attention_ms": 5.18
+      },
+      "Decode C=1 @ 32k": {
+        "total_ms": 15.4,
+        "attention_ms": 9.76
+      }
+    },
+    "decode64-2": {
+      "Prefill B=128 @ 4k": {
+        "total_ms": 198.22,
+        "attention_ms": 67.07
+      },
+      "Prefill B=128 @ 16k": {
+        "total_ms": 380.55,
+        "attention_ms": 249.12
+      },
+      "Warm Delta B=29 @ 32k": {
+        "total_ms": 186.64,
+        "attention_ms": 144.36
+      },
+      "Decode C=4 @ 4k": {
+        "total_ms": 20.65,
+        "attention_ms": 4.95
+      },
+      "Decode C=1 @ 32k": {
+        "total_ms": 14.68,
+        "attention_ms": 9.55
+      }
+    },
+    "prefill16-1": {
+      "Prefill B=128 @ 4k": {
+        "total_ms": 200.42,
+        "attention_ms": 67.18
+      },
+      "Prefill B=128 @ 16k": {
+        "total_ms": 381.43,
+        "attention_ms": 249.34
+      },
+      "Warm Delta B=29 @ 32k": {
+        "total_ms": 187.85,
+        "attention_ms": 144.6
+      },
+      "Decode C=4 @ 4k": {
+        "total_ms": 21.74,
+        "attention_ms": 5.27
+      },
+      "Decode C=1 @ 32k": {
+        "total_ms": 16.42,
+        "attention_ms": 10.72
+      }
+    },
+    "prefill16-2": {
+      "Prefill B=128 @ 4k": {
+        "total_ms": 200.67,
+        "attention_ms": 67.36
+      },
+      "Prefill B=128 @ 16k": {
+        "total_ms": 381.56,
+        "attention_ms": 249.32
+      },
+      "Warm Delta B=29 @ 32k": {
+        "total_ms": 188.07,
+        "attention_ms": 144.49
+      },
+      "Decode C=4 @ 4k": {
+        "total_ms": 21.73,
+        "attention_ms": 5.29
+      },
+      "Decode C=1 @ 32k": {
+        "total_ms": 16.56,
+        "attention_ms": 10.72
+      }
+    },
+    "prefill2-0": {
+      "Prefill B=128 @ 4k": {
+        "total_ms": 209.74,
+        "attention_ms": 78.43
+      },
+      "Prefill B=128 @ 16k": {
+        "total_ms": 436.19,
+        "attention_ms": 305.05
+      },
+      "Warm Delta B=29 @ 32k": {
+        "total_ms": 188.28,
+        "attention_ms": 144.62
+      },
+      "Decode C=4 @ 4k": {
+        "total_ms": 21.69,
+        "attention_ms": 5.25
+      },
+      "Decode C=1 @ 32k": {
+        "total_ms": 16.5,
+        "attention_ms": 10.75
+      }
+    },
+    "prefill4-0": {
+      "Prefill B=128 @ 4k": {
+        "total_ms": 211.0,
+        "attention_ms": 78.79
+      },
+      "Prefill B=128 @ 16k": {
+        "total_ms": 434.6,
+        "attention_ms": 302.64
+      },
+      "Warm Delta B=29 @ 32k": {
+        "total_ms": 188.33,
+        "attention_ms": 144.75
+      },
+      "Decode C=4 @ 4k": {
+        "total_ms": 21.61,
+        "attention_ms": 5.29
+      },
+      "Decode C=1 @ 32k": {
+        "total_ms": 16.43,
+        "attention_ms": 10.72
+      }
+    },
+    "prefill8-0": {
+      "Prefill B=128 @ 4k": {
+        "total_ms": 199.29,
+        "attention_ms": 66.86
+      },
+      "Prefill B=128 @ 16k": {
+        "total_ms": 388.06,
+        "attention_ms": 256.03
+      },
+      "Warm Delta B=29 @ 32k": {
+        "total_ms": 188.0,
+        "attention_ms": 144.24
+      },
+      "Decode C=4 @ 4k": {
+        "total_ms": 21.73,
+        "attention_ms": 5.33
+      },
+      "Decode C=1 @ 32k": {
+        "total_ms": 16.58,
+        "attention_ms": 10.78
+      }
+    },
+    "sharedgrid-1": {
+      "Prefill B=128 @ 4k": {
+        "total_ms": 198.67,
+        "attention_ms": 67.12
+      },
+      "Prefill B=128 @ 16k": {
+        "total_ms": 380.13,
+        "attention_ms": 249.4
+      },
+      "Warm Delta B=29 @ 32k": {
+        "total_ms": 187.97,
+        "attention_ms": 144.47
+      },
+      "Decode C=4 @ 4k": {
+        "total_ms": 21.73,
+        "attention_ms": 5.3
+      },
+      "Decode C=1 @ 32k": {
+        "total_ms": 15.68,
+        "attention_ms": 9.87
+      }
+    },
+    "sharedgrid-2": {
+      "Prefill B=128 @ 4k": {
+        "total_ms": 198.49,
+        "attention_ms": 67.05
+      },
+      "Prefill B=128 @ 16k": {
+        "total_ms": 380.41,
+        "attention_ms": 249.27
+      },
+      "Warm Delta B=29 @ 32k": {
+        "total_ms": 187.86,
+        "attention_ms": 144.52
+      },
+      "Decode C=4 @ 4k": {
+        "total_ms": 21.7,
+        "attention_ms": 5.27
+      },
+      "Decode C=1 @ 32k": {
+        "total_ms": 15.71,
+        "attention_ms": 9.85
+      }
+    },
+    "stagedkv-1": {
+      "Prefill B=128 @ 4k": {
+        "total_ms": 192.34,
+        "attention_ms": 61.23
+      },
+      "Prefill B=128 @ 16k": {
+        "total_ms": 357.59,
+        "attention_ms": 226.33
+      },
+      "Warm Delta B=29 @ 32k": {
+        "total_ms": 171.04,
+        "attention_ms": 127.63
+      },
+      "Decode C=4 @ 4k": {
+        "total_ms": 21.55,
+        "attention_ms": 5.24
+      },
+      "Decode C=1 @ 32k": {
+        "total_ms": 15.64,
+        "attention_ms": 9.83
+      }
+    },
+    "stagedkv-2": {
+      "Prefill B=128 @ 4k": {
+        "total_ms": 193.11,
+        "attention_ms": 61.06
+      },
+      "Prefill B=128 @ 16k": {
+        "total_ms": 357.81,
+        "attention_ms": 226.26
+      },
+      "Warm Delta B=29 @ 32k": {
+        "total_ms": 171.4,
+        "attention_ms": 128.27
+      },
+      "Decode C=4 @ 4k": {
+        "total_ms": 21.64,
+        "attention_ms": 5.26
+      },
+      "Decode C=1 @ 32k": {
+        "total_ms": 15.66,
+        "attention_ms": 9.84
+      }
+    },
+    "stage64-1": {
+      "Prefill B=128 @ 4k": {
+        "total_ms": 205.75,
+        "attention_ms": 71.9
+      },
+      "Prefill B=128 @ 16k": {
+        "total_ms": 413.51,
+        "attention_ms": 279.98
+      },
+      "Warm Delta B=29 @ 32k": {
+        "total_ms": 175.41,
+        "attention_ms": 130.48
+      },
+      "Decode C=4 @ 4k": {
+        "total_ms": 21.71,
+        "attention_ms": 5.25
+      },
+      "Decode C=1 @ 32k": {
+        "total_ms": 16.24,
+        "attention_ms": 10.14
+      }
+    },
+    "stage64-2": {
+      "Prefill B=128 @ 4k": {
+        "total_ms": 205.0,
+        "attention_ms": 72.08
+      },
+      "Prefill B=128 @ 16k": {
+        "total_ms": 413.43,
+        "attention_ms": 280.94
+      },
+      "Warm Delta B=29 @ 32k": {
+        "total_ms": 173.73,
+        "attention_ms": 129.27
+      },
+      "Decode C=4 @ 4k": {
+        "total_ms": 21.42,
+        "attention_ms": 5.21
+      },
+      "Decode C=1 @ 32k": {
+        "total_ms": 15.29,
+        "attention_ms": 9.71
+      }
+    },
+    "stageonly-1": {
+      "Prefill B=128 @ 4k": {
+        "total_ms": 205.06,
+        "attention_ms": 72.12
+      },
+      "Prefill B=128 @ 16k": {
+        "total_ms": 414.26,
+        "attention_ms": 280.66
+      },
+      "Warm Delta B=29 @ 32k": {
+        "total_ms": 174.15,
+        "attention_ms": 129.53
+      },
+      "Decode C=4 @ 4k": {
+        "total_ms": 22.26,
+        "attention_ms": 5.56
+      },
+      "Decode C=1 @ 32k": {
+        "total_ms": 16.41,
+        "attention_ms": 10.69
+      }
+    },
+    "stageonly-2": {
+      "Prefill B=128 @ 4k": {
+        "total_ms": 205.28,
+        "attention_ms": 72.09
+      },
+      "Prefill B=128 @ 16k": {
+        "total_ms": 413.53,
+        "attention_ms": 281.01
+      },
+      "Warm Delta B=29 @ 32k": {
+        "total_ms": 174.24,
+        "attention_ms": 130.28
+      },
+      "Decode C=4 @ 4k": {
+        "total_ms": 21.66,
+        "attention_ms": 5.23
+      },
+      "Decode C=1 @ 32k": {
+        "total_ms": 16.69,
+        "attention_ms": 10.71
+      }
+    }
+  },
+  "useful_kv_bandwidth_gbps_at_32k": {
+    "method": "32768 * 98304 BF16 KV bytes divided by the median C=1 attention time. This estimates useful bandwidth, not measured DRAM traffic.",
+    "hardware_peak": 546,
+    "control": 301.9,
+    "stagedkv": 327.5,
+    "stage64": 324.6
+  },
+  "selected_build": "stage64",
+  "decision": "Rejected the 16-way prefill split after the combined build changed the warm continuation. Retained only the build that reproduced the control SHA-256 on both long workloads in two serving runs.",
+  "batch_parity_output": [
+    "Batch Prefill [systems_metal4  ]: tok=576 (exp=576) cos=0.999978 gpu=9.63 ms",
+    "  Batch Prefill [coding_rust     ]: tok=8822 (exp=8822) cos=0.999965 gpu=31.25 ms",
+    "  Batch Prefill [math_exact      ]: tok=220 (exp=220) cos=0.999964 gpu=11.69 ms",
+    "  Batch Decode (C=3, 11 steps): PASS (33/33 exact, min_cos=0.999025, mean_gpu=10.93 ms -> 274.4 agg tok/s)"
+  ],
+  "c8_shared_prefix_single_pair": [
+    {
+      "build": "control",
+      "short_controls": [
+        {
+          "decode_tps": 162.6,
+          "tokens": 256
+        },
+        {
+          "decode_tps": 159.8,
+          "tokens": 256
+        },
+        {
+          "decode_tps": 154.4,
+          "tokens": 256
+        },
+        {
+          "decode_tps": 164.9,
+          "tokens": 256
+        },
+        {
+          "decode_tps": 157.7,
+          "tokens": 256
+        }
+      ],
+      "wall_s": 4.6276875420007855,
+      "aggregate_e2e_tps": 221.27682362004774,
+      "completion_tokens": 1024,
+      "streams": [
+        {
+          "cached_tokens": 4080,
+          "tokens": 128,
+          "sha256": "a39076e764549c9fde5aa11a49915f54132e652b91cfd76c9975690e99ef1e00"
+        },
+        {
+          "cached_tokens": 4096,
+          "tokens": 128,
+          "sha256": "ac17553be0caef796ae8e2d03e62e439817e467a5c56caf477fd335201d292f6"
+        },
+        {
+          "cached_tokens": 4096,
+          "tokens": 128,
+          "sha256": "7fa45bded1ed6187e6d5cfad706088759fd2e33945c65f87cf129b38f9880a0b"
+        },
+        {
+          "cached_tokens": 4096,
+          "tokens": 128,
+          "sha256": "01979e2bd82e3d97ee76dd89fed27b6ff6b2e5e578ec2a16f50f832f01f5e995"
+        },
+        {
+          "cached_tokens": 4096,
+          "tokens": 128,
+          "sha256": "5b8428102a50c8bd750c63ba3b6c309219782ded8f881b29662a18c2039e996f"
+        },
+        {
+          "cached_tokens": 4096,
+          "tokens": 128,
+          "sha256": "9b0321630808d45c8d437714dfceb2f08290c15b318b8fced90d1beb77a0e440"
+        },
+        {
+          "cached_tokens": 4096,
+          "tokens": 128,
+          "sha256": "81076dbc2d3cbc0be7d9af1e2ccfe5dfc5d2d47a2d46e4b6d38a312d2d2f7fb7"
+        },
+        {
+          "cached_tokens": 4096,
+          "tokens": 128,
+          "sha256": "a7d4e5721300c74bcb39990c43ae282daf96974862c60137cdbd2165c49a0ecb"
+        }
+      ]
+    },
+    {
+      "build": "stage64",
+      "short_controls": [
+        {
+          "decode_tps": 166.0,
+          "tokens": 256
+        },
+        {
+          "decode_tps": 157.8,
+          "tokens": 256
+        },
+        {
+          "decode_tps": 155.2,
+          "tokens": 256
+        },
+        {
+          "decode_tps": 163.8,
+          "tokens": 256
+        },
+        {
+          "decode_tps": 157.3,
+          "tokens": 256
+        }
+      ],
+      "wall_s": 4.632737958003418,
+      "aggregate_e2e_tps": 221.03559693700348,
+      "completion_tokens": 1024,
+      "streams": [
+        {
+          "cached_tokens": 4096,
+          "tokens": 128,
+          "sha256": "a39076e764549c9fde5aa11a49915f54132e652b91cfd76c9975690e99ef1e00"
+        },
+        {
+          "cached_tokens": 4096,
+          "tokens": 128,
+          "sha256": "ac17553be0caef796ae8e2d03e62e439817e467a5c56caf477fd335201d292f6"
+        },
+        {
+          "cached_tokens": 4080,
+          "tokens": 128,
+          "sha256": "7fa45bded1ed6187e6d5cfad706088759fd2e33945c65f87cf129b38f9880a0b"
+        },
+        {
+          "cached_tokens": 4096,
+          "tokens": 128,
+          "sha256": "01979e2bd82e3d97ee76dd89fed27b6ff6b2e5e578ec2a16f50f832f01f5e995"
+        },
+        {
+          "cached_tokens": 4096,
+          "tokens": 128,
+          "sha256": "5b8428102a50c8bd750c63ba3b6c309219782ded8f881b29662a18c2039e996f"
+        },
+        {
+          "cached_tokens": 4096,
+          "tokens": 128,
+          "sha256": "9b0321630808d45c8d437714dfceb2f08290c15b318b8fced90d1beb77a0e440"
+        },
+        {
+          "cached_tokens": 4096,
+          "tokens": 128,
+          "sha256": "81076dbc2d3cbc0be7d9af1e2ccfe5dfc5d2d47a2d46e4b6d38a312d2d2f7fb7"
+        },
+        {
+          "cached_tokens": 4096,
+          "tokens": 128,
+          "sha256": "a7d4e5721300c74bcb39990c43ae282daf96974862c60137cdbd2165c49a0ecb"
+        }
+      ]
+    }
+  ],
+  "c8_method": "Fresh server for each build. Prime 4096 shared prompt tokens, issue eight simultaneous distinct greedy /v1/completions requests with a 128-token limit. Aggregate throughput includes TTFT.",
+  "final_cycle": "cycle-20261202-190046.json",
+  "final_release_sha256": "9e37b3300a5c8d095455ea4459b1897bef458155c40487da5e195b7df4c46593"
+}

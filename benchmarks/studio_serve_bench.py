@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import hashlib
 import json
 import re
 import signal
@@ -137,7 +138,7 @@ async def stream_chat_request(
     decode_s = max(t_end - first_tok_t, 1e-6)
     comp_toks = int(usage.get("completion_tokens", 0))
     prompt_toks = int(usage.get("prompt_tokens", 0))
-    cached_toks = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
+    cached_toks = int(usage["prompt_tokens_details"]["cached_tokens"])
     uncached_prompt = max(prompt_toks - cached_toks, 1)
     decode_tps = ((comp_toks - 1) / decode_s) if comp_toks > 1 else 0.0
     prefill_tps = uncached_prompt / max(ttft_ms / 1000.0, 1e-6)
@@ -350,7 +351,11 @@ async def run_benchmarks() -> dict[str, Any]:
 
         # 5. Concurrent C=4 coding agents (4k shared repo prefix + 4 simultaneous SSE streams x 256 tok)
         print("[5/6] Concurrent C=4 coding-agent SSE benchmark (4k shared prefix, 256 tok x 4) ...")
-        prefix_4k_text = make_synthetic_repo_prefix(tokenizer, target_tokens=4096)
+        # Give the concurrent workload a distinct first KV block so the later
+        # 32k cold run uses exactly the same uncached prompt as the MLX baseline.
+        prefix_4k_text = make_synthetic_repo_prefix(tokenizer, target_tokens=4096).replace(
+            "You are a systems engineer", "You are a software engineer", 1
+        )
         queries = [
             "Write a Rust unit test checking PagedKvBlock eviction behavior.",
             "Suggest three cache-locality improvements for PagedKvBlock.",
@@ -453,6 +458,7 @@ async def run_benchmarks() -> dict[str, Any]:
             },
             endpoint="/v1/completions",
         )
+        assert cold_32k["cached_tokens"] == 0 and cold_32k["prompt_tokens"] == 32768, cold_32k
         print(
             f"      32k cold prefill: {cold_32k['prompt_tokens']} tok @ {cold_32k['prefill_tps']} tok/s "
             f"(TTFT={cold_32k['ttft_ms']} ms)"
@@ -478,6 +484,8 @@ async def run_benchmarks() -> dict[str, Any]:
             f"warm TTFT={warm_32k['ttft_ms']} ms | decode@32k={warm_32k['decode_tps']} tok/s"
         )
 
+        for turn in (cold_32k, warm_32k):
+            turn["completion_text_sha256"] = hashlib.sha256(turn["text"].encode()).hexdigest()
         final_health = (await client.get(f"{BASE_URL}/health", timeout=10.0)).json()
 
     return {

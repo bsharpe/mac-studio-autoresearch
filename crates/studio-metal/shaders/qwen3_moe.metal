@@ -657,9 +657,9 @@ kernel void q3_gqa_decode_splitkv(
     device bfloat* k_cache [[buffer(6)]],         // [48, 4, num_blocks, 16, 128]
     device bfloat* v_cache [[buffer(7)]],         // [48, 4, num_blocks, 16, 128]
     device const uint* page_table [[buffer(8)]],  // [num_blocks]
-    device float* split_m [[buffer(9)]],          // [32, 32]
-    device float* split_l [[buffer(10)]],         // [32, 32]
-    device float* split_o [[buffer(11)]],         // [32, 32, 128]
+    device float* split_m [[buffer(9)]],          // [32, num_splits]
+    device float* split_l [[buffer(10)]],         // [32, num_splits]
+    device float* split_o [[buffer(11)]],         // [32, num_splits, 128]
     constant AttnParams& params [[buffer(12)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
@@ -811,7 +811,7 @@ kernel void q3_gqa_decode_splitkv(
         }
     }
 
-    uint out_idx = qh * 32u + split_idx;
+    uint out_idx = qh * params.num_splits + split_idx;
     if (lane == 0u) {
         split_m[out_idx] = m_local;
         split_l[out_idx] = l_local;
@@ -820,15 +820,15 @@ kernel void q3_gqa_decode_splitkv(
 }
 
 kernel void q3_gqa_decode_splitkv_reduce(
-    device const float* split_m [[buffer(0)]],   // [32, 32]
-    device const float* split_l [[buffer(1)]],   // [32, 32]
-    device const float* split_o [[buffer(2)]],   // [32, 32, 128]
+    device const float* split_m [[buffer(0)]],   // [32, num_splits]
+    device const float* split_l [[buffer(1)]],   // [32, num_splits]
+    device const float* split_o [[buffer(2)]],   // [32, num_splits, 128]
     device float* attn_out [[buffer(3)]],        // [32, 128]
     constant AttnParams& params [[buffer(4)]],
     uint qh [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_threadgroup]])
 {
-    uint base = qh * 32u;
+    uint base = qh * params.num_splits;
     float m_global = -1e30f;
     for (uint s = 0u; s < params.num_splits; ++s) {
         if (split_l[base + s] > 0.0f) {
@@ -1898,9 +1898,8 @@ kernel void q3_batch_prefill_gqa_attn(
     }
 }
 
-// 11e2. 2-BARRIER 31 KiB SRAM Hardware simdgroup_matrix GQA FlashAttention (TQ=8 x 8 Q heads = 64 Q rows/TG!)
-//       Loads K[16][128] AND V[16][128] together in ONE coalesced pass -> ONLY 2 barriers per 16 KV tokens!
-//       Qs[64][128] in SRAM + register-resident O[16] + ZERO sc[16] spill!
+// Each threadgroup processes eight prompt tokens and eight query heads.
+// Staging K and V together requires two threadgroup barriers per 16-token KV block.
 //       Grid: (4 KV heads, ceil(B / 8), num_splits), threads = 256.
 kernel void q3_batch_prefill_gqa_sgmm(
     device const float* batch_qkv [[buffer(0)]],      // [B, 5120]
@@ -1927,9 +1926,10 @@ kernel void q3_batch_prefill_gqa_sgmm(
     uint tile_max_pos = positions[b_base + n_tok - 1u];
     uint total_kv = tile_max_pos + 1u;
 
-    // 27.75 KiB SRAM with +8 bank-conflict-free padding on BOTH Qs and KVs!
+    // 32 KiB of threadgroup storage. Stage both K and V before computing scores.
     threadgroup half  Qs[64][136];    // 17.4 KiB
-    threadgroup half  KVs[16][136];   //  4.35 KiB (reused K then V)
+    threadgroup half Ks[16][136];
+    threadgroup half Vs[16][136];
     threadgroup float Ss[8][8][16];   //  4.00 KiB
     threadgroup half  Ps[8][8][16];   //  2.00 KiB
     threadgroup float m_cur[64];
@@ -1982,11 +1982,16 @@ kernel void q3_batch_prefill_gqa_sgmm(
             uint col4 = (idx & 31u) << 2;
             if (row16 < n_in_blk) {
                 float4 kv = float4(*(device const bfloat4*)(k_cache + blk_base + (ulong)row16 * 128ul + col4));
-                KVs[row16][col4 + 0u] = half(kv.x); KVs[row16][col4 + 1u] = half(kv.y);
-                KVs[row16][col4 + 2u] = half(kv.z); KVs[row16][col4 + 3u] = half(kv.w);
+                Ks[row16][col4 + 0u] = half(kv.x); Ks[row16][col4 + 1u] = half(kv.y);
+                Ks[row16][col4 + 2u] = half(kv.z); Ks[row16][col4 + 3u] = half(kv.w);
+                float4 vv = float4(*(device const bfloat4*)(v_cache + blk_base + (ulong)row16 * 128ul + col4));
+                Vs[row16][col4 + 0u] = half(vv.x); Vs[row16][col4 + 1u] = half(vv.y);
+                Vs[row16][col4 + 2u] = half(vv.z); Vs[row16][col4 + 3u] = half(vv.w);
             } else {
-                KVs[row16][col4 + 0u] = 0.0h; KVs[row16][col4 + 1u] = 0.0h;
-                KVs[row16][col4 + 2u] = 0.0h; KVs[row16][col4 + 3u] = 0.0h;
+                Ks[row16][col4 + 0u] = 0.0h; Ks[row16][col4 + 1u] = 0.0h;
+                Ks[row16][col4 + 2u] = 0.0h; Ks[row16][col4 + 3u] = 0.0h;
+                Vs[row16][col4 + 0u] = 0.0h; Vs[row16][col4 + 1u] = 0.0h;
+                Vs[row16][col4 + 2u] = 0.0h; Vs[row16][col4 + 3u] = 0.0h;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2000,8 +2005,8 @@ kernel void q3_batch_prefill_gqa_sgmm(
             for (uint d = 0u; d < 128u; d += 8u) {
                 simdgroup_half8x8 qm, k0, k1;
                 simdgroup_load(qm, &Qs[q_row_base][d], 136, ulong2(0, 0), false);
-                simdgroup_load(k0, &KVs[0][d], 136, ulong2(0, 0), true);
-                simdgroup_load(k1, &KVs[8][d], 136, ulong2(0, 0), true);
+                simdgroup_load(k0, &Ks[0][d], 136, ulong2(0, 0), true);
+                simdgroup_load(k1, &Ks[8][d], 136, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(s0, qm, k0, s0);
                 simdgroup_multiply_accumulate(s1, qm, k1, s1);
             }
@@ -2037,22 +2042,6 @@ kernel void q3_batch_prefill_gqa_sgmm(
             need_rescale = simd_any(lane < 8u && al_me != 1.0f);
             simdgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (uint idx = tid; idx < 512u; idx += 256u) {
-            uint row16 = idx >> 5;
-            uint col4 = (idx & 31u) << 2;
-            if (row16 < n_in_blk) {
-                float4 vv = float4(*(device const bfloat4*)(v_cache + blk_base + (ulong)row16 * 128ul + col4));
-                KVs[row16][col4 + 0u] = half(vv.x); KVs[row16][col4 + 1u] = half(vv.y);
-                KVs[row16][col4 + 2u] = half(vv.z); KVs[row16][col4 + 3u] = half(vv.w);
-            } else {
-                KVs[row16][col4 + 0u] = 0.0h; KVs[row16][col4 + 1u] = 0.0h;
-                KVs[row16][col4 + 2u] = 0.0h; KVs[row16][col4 + 3u] = 0.0h;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
         if (any_active) {
             if (need_rescale) {
                 simdgroup_float8x8 d_mat;
@@ -2069,8 +2058,8 @@ kernel void q3_batch_prefill_gqa_sgmm(
             for (uint i = 0u; i < 16u; ++i) {
                 uint d = i * 8u;
                 simdgroup_half8x8 v0, v1;
-                simdgroup_load(v0, &KVs[0][d], 136, ulong2(0, 0), false);
-                simdgroup_load(v1, &KVs[8][d], 136, ulong2(0, 0), false);
+                simdgroup_load(v0, &Vs[0][d], 136, ulong2(0, 0), false);
+                simdgroup_load(v1, &Vs[8][d], 136, ulong2(0, 0), false);
                 simdgroup_multiply_accumulate(O[i], p0, v0, O[i]);
                 simdgroup_multiply_accumulate(O[i], p1, v1, O[i]);
             }
