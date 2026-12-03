@@ -12,6 +12,39 @@ improve them through repeatable, bounded experiments. Optimize both
 coding agents—without sacrificing correctness, numerical quality, 16-bit KV
 precision, or OpenAI API compatibility.
 
+## Quickstart
+
+Requires a Mac Studio (`Mac16,9`, M4 Max 64 GiB) on macOS 27.2+ with Xcode Metal 4 CLI tools and Rust `1.100+`:
+
+```bash
+# 1. Clone and symlink the model checkpoint (symlinks only; no downloads at startup)
+git clone https://github.com/bsharpe/mac-studio-autoresearch.git
+cd mac-studio-autoresearch
+checkpoint="$(hf download rao-studios/Qwen3-Coder-30B-A3B-Instruct-mlx-4bit --quiet)"
+mkdir -p models && ln -s "$checkpoint" models/qwen3-coder-30b-a3b-4bit
+
+# 2. Build Rust + Metal 4 bridge + offline .metallib shaders
+cargo build --release
+
+# 3. Start the OpenAI-compatible HTTP/SSE server (strict 128k BF16 KV, boots in ~2s)
+./target/release/studio serve --port 8080
+```
+
+In another terminal:
+
+```bash
+# Query the OpenAI /v1/chat/completions endpoint
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qwen3-coder-30b-a3b-4bit","messages":[{"role":"user","content":"Write a Rust ring buffer."}],"temperature":0,"max_tokens":256}'
+
+# Or run a one-shot CLI generation directly (no server needed)
+./target/release/studio generate --prompt "Write a Rust fn fib(n: u64) -> u64" --max-tokens 128
+
+# Run the full bounded verification suite (build, tests, Metal 4 probe, 44/44 parity, 200+ tok/s bench)
+./scripts/run_test_cycle.sh
+```
+
 ## Measured Performance (`studio serve` vs `mlx-lm` on M4 Max)
 
 Measured head-to-head on this exact Apple Mac Studio (`Mac16,9`, M4 Max 40-core
