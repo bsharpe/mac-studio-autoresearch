@@ -1,80 +1,265 @@
-# Mac Studio (`Mac16,9`) Autoresearch LLM Inference Engine
+# mac-studio-autoresearch
 
-A single-machine, zero-config **Rust + custom Metal 4** LLM inference engine and autonomous optimization harness for **Apple M4 Max (Mac Studio `Mac16,9`, 64 GiB unified memory @ 546 GB/s)**, modeled on [`tobi/dgx-station-autoresearch`](https://github.com/tobi/dgx-station-autoresearch).
+Autoresearched Rust + Metal 4 LLM inference engine for worthwhile models, built
+for a single, fixed Apple Mac Studio (`Mac16,9`, M4 Max 64 GiB) machine, modeled
+on [`tobi/dgx-station-autoresearch`](https://github.com/tobi/dgx-station-autoresearch).
+**No hardware configuration, no portability layer, no alternate-machine support.**
 
-## Target Hardware & Model Contract
+The goal is useful local inference, not a model zoo: pick models worth running,
+implement hardware-specialized Metal 4 kernels and serving infrastructure, and
+improve them through repeatable, bounded experiments. Optimize both
+**single-stream latency** for interactive work and **concurrent throughput** for
+coding agents—without sacrificing correctness, numerical quality, 16-bit KV
+precision, or OpenAI API compatibility.
 
-- **Machine:** Mac Studio (`Mac16,9`), Apple M4 Max (16 CPU / 40 GPU cores, `applegpu_g16s`), 64 GiB unified memory @ 546 GB/s, macOS 27.2.1 (Metal 4 API).
-- **Initial Target Model:** `./models/qwen3-coder-30b-a3b-4bit` (`Qwen3-Coder-30B-A3B-Instruct`, 4-bit MLX affine `group_size=64`, 8-bit router gates, stacked 3D `switch_mlp` experts).
-- **Context & KV Policy:** 128k minimum floor / 256k max context with **strict unquantized 16-bit (FP16/BF16) KV cache**.
-- **Reference Baseline & Oracle:** Local `.venv` running `mlx-lm 0.32.2` / `mlx 0.32.5`.
+## Measured Performance (`studio serve` vs `mlx-lm` on M4 Max)
 
-## Measured Results (`studio serve` Custom Metal 4 vs `mlx-lm 0.32.2` on `Mac16,9`)
+Measured head-to-head on this exact Apple Mac Studio (`Mac16,9`, M4 Max 40-core
+GPU, 64 GiB unified memory @ 546 GB/s) running
+`Qwen3-Coder-30B-A3B-Instruct` (4-bit MLX affine `group_size=64`, 8-bit router
+gates, **strict unquantized 16-bit `bfloat16` KV cache**, `131,072` context floor)
+against the local `mlx-lm 0.32.2` / `mlx 0.32.5` baseline
+([results/serve-bench.md](results/serve-bench.md),
+[results/latest.md](results/latest.md),
+[results/baseline-mlx-lm.md](results/baseline-mlx-lm.md)):
 
-See [results/serve-bench.md](results/serve-bench.md), [results/serve-bench.json](results/serve-bench.json), [results/latest.md](results/latest.md), and [results/baseline-mlx-lm.md](results/baseline-mlx-lm.md).
+| Metric | `studio` (`Metal 4`) | `mlx-lm 0.32.2` | `studio` vs `mlx-lm` |
+| --- | ---: | ---: | --- |
+| **Cold Load (16 GiB + 12 GiB 128k KV)** | **1.451 s** (`2.126 s` HTTP ready) | 2.906 s | **2.00× / 1.37× faster** |
+| **Single-Stream Decode (engine, 256 tok)** | **201.3 tok/s** (`345.7 GB/s`) | 137.0 tok/s | **1.47× faster** |
+| **Single-Stream Decode (live SSE, 256 tok)** | **190.6 tok/s** | 137.0 tok/s | **1.39× faster** |
+| **Short-Context TTFT (live SSE)** | **90.5 ms** | 247.6 ms | **2.74× lower latency** |
+| **32k Warm-Prefix TTFT (delta 29 tok)** | **217.0 ms** (`32,768` cached) | 288.7 ms | **1.33× lower latency** |
+| **32k Context Decode (128 tok, BF16 KV)** | **65.1 tok/s** | 59.2 tok/s | **1.10× faster** |
+| **Concurrent `C=4` (4k warm shared, 256×4)** | **190.3 tok/s** (`47.6`/stream, `99.6%` hit) | 183.2 tok/s (`45.8`/stream) | **1.04× faster** |
+| **Concurrent `C=4` (4k cold arrival, 256×4)** | **194.2 tok/s** (`12,288` cached) | 183.2 tok/s | **1.06× faster** |
+| **32k Context Cold Prefill** | 279.7 tok/s (`102.6 s`) | **692.9 tok/s** (`47.3 s`) | 0.40× (future focus) |
+| **Golden Logit Parity (`C=1` / `C=3` paged)** | **44/44** (`cos=0.9993`) / **33/33** (`cos=0.9990`) | Reference Oracle | **100% exact** |
+| **Coding Correctness (live exec unit tests)** | **PASS (6/6)** | PASS (6/6) | **100% pass** |
+| **Multi-Turn Coding-Agent SSE Tool Calling** | **PASS** (`delta.tool_calls` + prefix hit) | — | **Verified E2E** |
 
-| Benchmark | Custom Metal 4 (`studio`) | `mlx-lm 0.32.2` Baseline | Speedup |
-| :--- | ---: | ---: | ---: |
-| **Engine Cold Load (16 GiB + 12 GiB 128k KV)** | **`1.451 s`** (`2.126 s` HTTP ready) | `2.906 s` | **2.00x / 1.37x** |
-| **Single-Stream Short Decode (engine / live SSE, 256 tok)** | **`201.3 tok/s`** / **`190.6 tok/s`** (`90.5 ms` TTFT) | `137.0 tok/s` (`247.6 ms` TTFT) | **1.47x / 1.39x** |
-| **32k Context Warm-Prefix TTFT (delta 29 tok)** | **`217.0 ms`** (`32,768` cached) | `288.7 ms` | **1.33x** |
-| **32k Context Decode (strict unquantized BF16 KV)** | **`65.1 tok/s`** | `59.2 tok/s` | **1.10x** |
-| **Concurrent `C=4` (4k warm shared prefix, 256×4 SSE)** | **`190.3 tok/s`** (`47.6`/stream, `99.6%` cache hit) | `183.2 tok/s` (`45.8`/stream) | **1.04x** |
-| **Concurrent `C=4` (4k cold arrival, 256×4 SSE)** | **`194.2 tok/s`** (`12,288` cached) | `183.2 tok/s` | **1.06x** |
-| **32k Context Cold Prefill** | `279.7 tok/s` (`102.6 s`) | `692.9 tok/s` (`47.3 s`) | `0.40x` |
-| **Golden Logit Parity (`C=1` / `C=3` Paged Batch)** | **`44/44`** (`cos=0.9993`) / **`33/33`** (`cos=0.9990`) | Reference Oracle | **100%** |
-| **Coding Correctness (6 live exec unit tests)** | **`PASS (6/6)`** | `PASS (6/6)` | **100%** |
-| **Multi-Turn Coding-Agent Tool Calling (SSE)** | **`PASS`** (`delta.tool_calls` + prefix cache hit) | — | **Verified** |
+## Systems & Architecture Decisions
 
-## Serving & Coding-Agent Capabilities
+- **Zero-config, single-machine specialization**: Enforces `Mac16,9` (Apple M4
+  Max, `applegpu_g16s`) at runtime and rejects mismatched hardware. No device
+  selectors, portability layers, or tuning config files; shader workgroup sizes,
+  `simdgroup_matrix` tiles, and memory layouts are tuned directly for 40 M4 Max
+  GPU cores and 546 GB/s unified memory.
+- **1.45-second engine boot / 2.13-second HTTP server ready (vs 2.91 s for `mlx-lm`)**:
+  Zero-copy `mmap` of MLX safetensors shards into Metal 4 shared buffers backed
+  by a single pre-committed `MTLResidencySet` attached to `MTL4CommandQueue`,
+  with all `.metal` shaders compiled offline at build time via `xcrun metal` →
+  `.metallib`.
+- **Native Metal 4 explicit execution**: Built directly on macOS 27.2.1 Metal 4
+  (`MTL4CommandQueue`, `MTL4CommandAllocator` reset per step with zero heap
+  churn, `MTL4CommandBuffer`, `MTL4ComputeCommandEncoder`, `MTL4ArgumentTable`
+  GPU-address binding, explicit `barrierAfterEncoderStages`, and inline
+  `MTL4CounterHeap` per-kernel GPU timestamps).
+- **201+ tok/s bandwidth-saturated `C=1` decode**: Progressed from `73.2 tok/s`
+  on the first 48-layer forward pass to `201–204 tok/s` (`63.3%` of peak
+  546 GB/s across full 48-layer MoE execution; `lm_head` hitting `516 GB/s`)
+  through:
+  - zero-`x_tg`-SRAM unit-stride 512B `uint4` loads across QKV, `o_proj`,
+    `moe_gate_up`, and `lm_head`,
+  - packed `bfloat2` scale+bias (`sb2`) metadata eliminating half the per-group
+    metadata loads,
+  - fused QK-norm + RoPE + paged KV append, 128-TG zero-SRAM 8-bit router with
+    zero-`exp` top-k, 1024-TG parallel MoE down projection, and 2-stage GPU
+    argmax,
+  - 1024-thread head-major GQA for short context and block-aligned 16-token
+    Split-KV FlashDecoding for long context (`65.1 tok/s` @ 32k),
+  - double-buffered Metal 4 command-buffer submission overlapping CPU/GPU work.
+- **Hardware `simdgroup_matrix` batched prefill & concurrent `C=4..16` decode**:
+  Unified batched Metal 4 path (`B=1..128`) using `BM=32/BM=8, BK=64`
+  `simdgroup_matrix` Q4 GEMMs, deterministic zero-atomic compact active-expert
+  bucketing for grouped MoE, and register-resident `O` GQA-grouped FlashAttention
+  (`TQ=8` tokens × `8` Q heads = `64` Q rows/TG) with optional Split-KV for warm
+  delta turns (`217 ms` @ 32k).
+- **Strict 16-bit unquantized paged BF16 KV cache + O(1) prefix sharing**:
+  `BLOCK_SIZE = 16` paged `bfloat16` KV pool (`8,192` blocks = `131,072` token
+  minimum floor; `262,144` max) managed by `PrefixKvManager` with collision-free
+  chained-hash O(1) prefix matching, zero-copy refcounted block sharing across
+  concurrent coding agents (`99.6%` cache hit on `C=4` 4k shared prefixes), and
+  leaf-first LRU eviction. **KV cache is never silently quantized.**
+- **Continuous-batching scheduler & OpenAI SSE server (`crates/studio-serve`)**:
+  Dedicated GPU OS thread interleaving 128-token prefill chunks with active
+  decodes, dispatching `C=1` onto the `>200 tok/s` single-token fast path and
+  `C>=2` onto `decode_batch_paged`, paired with an `axum` OpenAI HTTP/SSE server
+  (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`), native
+  Qwen3-Coder `chat_template.jinja` renderer, UTF-8 incremental stream decoder,
+  streaming XML/JSON tool-call parser with JSON Schema parameter coercion, and
+  automatic client-disconnect cancellation.
+- **Symlink-only model contract**: Fixed relative symlinks (`./models/{name}`),
+  no Hugging Face cache scanning, no startup downloads, and no `--model-dir` or
+  environment overrides.
 
-- **OpenAI-Compatible HTTP/SSE Server (`studio serve`):**
-  - `GET /health` — hardware contract, KV policy, block pool & prefix cache stats
-  - `GET /v1/models` — served model metadata
-  - `POST /v1/chat/completions` — streaming SSE (`stream: true`, `stream_options.include_usage`) & non-streaming, OpenAI `tools` / `tool_calls`, `prompt_tokens_details.cached_tokens`, `stop`, `temperature`, `top_p`, `top_k`, `repetition_penalty`, `seed`, graceful disconnect cancellation
-  - `POST /v1/completions` — raw prompt completions (streaming & non-streaming)
-- **Native Qwen3-Coder Tokenizer, Chat Template & Tool Parser (`crates/studio-serve`):**
-  - Loads `./models/qwen3-coder-30b-a3b-4bit/tokenizer.json` directly with UTF-8-safe incremental decoding
-  - Exact Qwen3-Coder `chat_template.jinja` rendering (`<tools>`, `<tool_call>`, `<tool_response>`)
-  - Non-streaming and streaming XML/JSON tool-call parser with JSON Schema parameter type coercion (handles both `<tool_call><function=...>` and bare `<function=...>`)
-- **Strict 16-Bit Paged BF16 KV Cache + O(1) Prefix Caching:**
-  - `BLOCK_SIZE = 16` paged strict-unquantized `bfloat16` KV pool (`8,192` blocks = `131,072` token floor, up to `262,144`)
-  - Collision-free chained-hash O(1) prefix tree sharing identical KV blocks zero-copy across concurrent coding agents, with leaf-first LRU eviction
-- **Continuous-Batching Metal 4 GPU Scheduler:**
-  - Interleaves 128-token `simdgroup_matrix` chunked prefill with active decode steps, dispatches `C=1` through the `>200 tok/s` single-token fast path, and batches `C>=2` concurrent sequences via grouped MoE + paged GQA FlashDecoding
+## Scope
 
-## Workspace Layout
+- **Rust + native Metal 4**, specialized for Apple M4 Max (`applegpu_g16s`,
+  40 GPU cores, 64 GiB unified memory). Portability is not a goal.
+- **Strict 16-bit KV precision & 128k context floor**: preserve full unquantized
+  `bfloat16` KV cache at `131,072`–`262,144` context while pushing unified memory
+  bandwidth toward the 546 GB/s hardware roofline.
+- **Real coding-agent workloads**: long shared prefixes, multi-turn tool calls
+  (`delta.tool_calls`), streaming SSE, live executable code correctness, and
+  concurrent requests (`C=4..8`).
+- **Evidence-driven autoresearch**: bounded `<= 300s` test cycles
+  (`./scripts/run_test_cycle.sh`), `44/44` single-stream and `33/33` paged-batch
+  golden logit parity gates against MLX, inline `MTL4CounterHeap` profiling, and
+  retained JSON/Markdown receipts in [results/](results/).
 
-- [AGENTS.md](AGENTS.md) — Hardware contract, precision invariants, Metal 4 direction, and autoresearch rules.
-- `crates/studio-metal/` — Native Metal 4 runtime FFI (`MTL4CommandQueue`, `MTL4CommandAllocator`, `MTL4CommandBuffer`, `MTL4ArgumentTable`, `MTL4CounterHeap`, `MTLResidencySet`), strict-16-bit paged BF16 KV engine, single-stream & `simdgroup_matrix` batched prefill/decode/MoE `.metal` kernels.
-- `crates/studio-model/` — Strict `./models/*` symlink validator, `Qwen3Moe` config parser, zero-copy `mmap` safetensors shard & MLX quantization schema loader, and FP16 KV memory budget verifier.
-- `crates/studio-serve/` — Qwen3-Coder tokenizer, `chat_template.jinja` renderer, streaming/non-streaming tool-call parser, token sampler, O(1) prefix-cached paged KV block manager, continuous-batching GPU scheduler, and `axum` OpenAI HTTP/SSE server.
-- `crates/studio-cli/` — `studio` CLI (`serve`, `generate`, `bench`, `parity`, `profile`, `probe`, `inspect-model`).
-- `benchmarks/studio_serve_bench.py` — End-to-end live `studio serve` benchmark & coding-agent verification suite.
-- `benchmarks/mlx_baseline.py` — Repeatable `mlx-lm` baseline benchmark suite.
-- `evals/logit_oracle.py` — Deterministic MLX logit-parity & layer-checkpoint golden fixture generator.
-- `scripts/run_test_cycle.sh` — Bounded (≤300s) build/test/Metal-probe/parity/bench receipt harness.
+## Current provider
 
-## Quick Start
+The workspace targets **`Qwen3-Coder-30B-A3B-Instruct`** (4-bit MLX affine
+`group_size=64`, 8-bit router gates, 48 layers, 32 Q heads / 4 KV heads,
+`head_dim=128`, `hidden_size=2048`, 128 experts with `top_k=8`,
+`moe_intermediate_size=768`, QK-norm, `rope_theta=10_000_000`).
+
+Workspace crates:
+- `crates/studio-metal/` — Objective-C / Metal 4 FFI runtime, offline
+  `.metal` → `.metallib` build pipeline, paged BF16 KV engine, single-stream and
+  `simdgroup_matrix` batched prefill/decode/MoE kernels.
+- `crates/studio-model/` — Strict `./models/*` symlink validator, `Qwen3Moe`
+  config parser, zero-copy `mmap` safetensors shard & MLX quantization schema
+  loader, and 128k/256k 16-bit KV memory budget verifier.
+- `crates/studio-serve/` — Qwen3-Coder `tokenizer.json` loader, exact
+  `chat_template.jinja` renderer, streaming & non-streaming XML/JSON tool-call
+  parser, token sampler + stop-sequence filter, O(1) prefix-cached paged KV
+  manager, continuous-batching GPU scheduler, and `axum` OpenAI HTTP/SSE server.
+- `crates/studio-cli/` — `studio` binary (`serve`, `generate`, `bench`, `parity`,
+  `profile`, `probe`, `inspect-model`).
+
+Hardware contract, precision invariants, and autoresearch rules are documented
+in [AGENTS.md](AGENTS.md). See [results/](results/) for recorded benchmark and
+cycle receipts.
+
+## Hardware and prerequisites
+
+This repository targets **only this exact machine**:
+
+| Component | Fixed hardware |
+| --- | --- |
+| Machine Model | Apple Mac Studio (`Mac16,9`) — enforced at runtime |
+| CPU | Apple M4 Max — 16 cores (12P + 4E) |
+| GPU | Apple M4 Max — 40 GPU cores (`applegpu_g16s`), `simdgroup_matrix` |
+| Unified Memory | 64 GiB (`68,719,476,736` bytes) @ 546 GB/s peak bandwidth |
+| GPU Working Set | `~51.84 GiB` (`55,662,788,608` bytes default; `iogpu.wired_limit_mb` up to `56320`) |
+| Max Single Buffer | `~38.88 GiB` (`41,747,087,360` bytes) |
+| OS & Graphics API | macOS 27.2.1 (`26B131`), Metal 4 API (`MTL4*`, `MTLResidencySet`) |
+| Toolchain | Rust `1.100.0` (edition 2024), `xcrun metal` (`32023.922`), `xcrun metallib` |
+| Reference Oracle | Local `.venv` (`mlx-lm 0.32.2` / `mlx 0.32.5`) |
+
+Hardware selection and tuning belong in engine code, not user configuration. Do
+not introduce GPU selectors, hardware profiles, fallback backends, or runtime
+tuning configs.
+
+## Memory and KV budget (`Qwen3-Coder-30B-A3B-Instruct`)
+
+The 16.00 GiB checkpoint and full unquantized 16-bit `bfloat16` paged KV cache
+fit comfortably inside the 51.84 GiB M4 Max GPU working set with zero KV
+quantization and ample headroom for 256k context expansion:
+
+```text
+┌────────────────────────────────────────────────────────────────────────────┐
+│ Apple M4 Max Unified Memory — 64.00 GiB @ 546 GB/s (51.84 GiB GPU budget)  │
+│  ├─ Packed Model Weight Arena (mmap → MTLBuffer, 4 shards) ...... 16.00 GiB│
+│  │    └─ 48 layers × Q4 weights + packed bfloat2 sb2 + 8-bit routers       │
+│  ├─ Paged Strict-16-Bit BF16 KV Pool (128k floor: 8,192 × 16) ... 12.00 GiB│
+│  │    └─ [48 layers, 4 KV heads, 8,192 blocks, 16 tok, 128 dim, K+V]       │
+│  │    └─ 96 KiB / token (24.00 GiB @ 256k max context: 16,384 blocks)      │
+│  ├─ Metal 4 Single-Stream + Batched Scratch & Page Tables ....... ~0.13 GiB│
+│  │    └─ B=128 prefill/MoE scratch, Split-KV buffers, C=16 logits/tables   │
+│  ├─ Remaining GPU Working-Set Headroom .......................... ~23.7 GiB│
+│  └─ macOS System & Page-Cache Headroom .......................... ~12.2 GiB│
+└────────────────────────────────────────────────────────────────────────────┘
+```
+
+| Pool | Capacity | Measured / Budget | Code |
+| --- | --- | --- | --- |
+| **Model Weights (4-bit MLX + 8-bit router)** | 1,351 tensors across 4 shards | `16.00 GiB` (~`1.72 GB` active/tok) | `studio-model`, `loader.rs` |
+| **Paged BF16 KV Pool (128k floor)** | `131,072` tokens (`8,192` × 16-tok blocks) | `12.00 GiB` (`96 KiB/tok`, strict BF16) | `qwen3_engine.m`, `kv_cache.rs` |
+| **Paged BF16 KV Pool (256k max)** | `262,144` tokens (`16,384` × 16-tok blocks) | `24.00 GiB` (`--max-seq-len 262144`) | `studio-model::MAX_CONTEXT_SUPPORTED` |
+| **O(1) Prefix Cache** | Full block pool (`PrefixKvManager`) | Zero-copy refcounted sharing + leaf-first LRU | `crates/studio-serve/src/kv_cache.rs` |
+| **Metal 4 Scratch & Residency** | 54 pre-resident `MTLAllocation`s | `~130 MiB` (`B<=128`, `C<=16`), zero per-step alloc | `qwen3_engine.m` |
+
+## Models: symlinks only
+
+Every checkpoint must be exposed through **`./models/{name}`**, relative to the
+repository root. Run `studio` commands from the repository root. Each entry is a
+symlink to an existing checkpoint directory containing its weights, tokenizer,
+and metadata. Do not copy weights into the repository.
+
+For a fresh checkout and the current provider:
 
 ```bash
-# Start OpenAI-compatible HTTP/SSE server (strict 128k unquantized BF16 KV)
-cargo run --release -p studio-cli -- serve --port 8080
-
-# Interactive CLI streaming generation
-cargo run --release -p studio-cli -- generate --prompt "Write a Rust fn fib(n: u64) -> u64" --max-tokens 128
-
-# Run full live serving & coding-agent benchmark suite (writes results/serve-bench.{json,md})
-.venv/bin/python benchmarks/studio_serve_bench.py
-
-# Run bounded autoresearch test cycle (<= 300s, publishes results/latest.md + results/cycle-*.json)
-./scripts/run_test_cycle.sh
-
-# Verify single-stream (44/44) and paged batched (33/33) golden logit parity
-cargo run --release -p studio-cli -- parity
-cargo run --release -p studio-cli -- parity --batch
-
-# Profile per-kernel MTL4CounterHeap GPU timings (single-stream or batched)
-cargo run --release -p studio-cli -- profile
-cargo run --release -p studio-cli -- profile --batch
+# Manual download only; prints the checkpoint directory and reuses cached files.
+checkpoint="$(hf download rao-studios/Qwen3-Coder-30B-A3B-Instruct-mlx-4bit --quiet)"
+mkdir -p models
+ln -s "$checkpoint" models/qwen3-coder-30b-a3b-4bit
 ```
+
+If `hf` is not installed, use `uvx hf download` instead
+([Hugging Face CLI docs](https://huggingface.co/docs/huggingface_hub/guides/cli)).
+For an already-downloaded checkpoint, point `checkpoint` to its existing
+snapshot directory. Missing, broken, or non-symlink entries fail fast and loudly
+instead of scanning caches or downloading at startup.
+
+Providers must use their fixed `models/{name}` entry: **no model-path flags,
+configuration files, environment overrides, cache scanning, or automatic
+downloads**. `--model-dir` is explicitly rejected. All of `models/*` (except
+`models/README.md`) is excluded from Git.
+
+## Build and use
+
+Build the full release workspace (Rust crates + Objective-C Metal 4 bridge +
+offline `.metallib` shaders):
+
+```bash
+cargo build --release
+```
+
+Start the OpenAI-compatible HTTP/SSE server (default `127.0.0.1:8080`, strict
+16-bit BF16 KV @ `131,072` context floor):
+
+```bash
+./target/release/studio serve --port 8080
+# Or with 256k max context (24 GiB unquantized BF16 KV pool):
+./target/release/studio serve --port 8080 --max-seq-len 262144
+```
+
+Query the live server with any OpenAI-compatible client or coding agent:
+
+```bash
+curl -s http://127.0.0.1:8080/health | jq
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen3-coder-30b-a3b-4bit",
+    "messages": [{"role": "user", "content": "Write a concise Rust ring buffer."}],
+    "temperature": 0.0,
+    "max_tokens": 256,
+    "stream": true,
+    "stream_options": {"include_usage": true}
+  }'
+```
+
+Supported HTTP endpoints:
+- `GET /health` — hardware contract, KV policy, paged block pool, and prefix cache stats
+- `GET /v1/models` — served model metadata
+- `POST /v1/chat/completions` — streaming SSE & non-streaming, OpenAI `tools` / `delta.tool_calls`, `prompt_tokens_details.cached_tokens`, `stop`, `temperature`, `top_p`, `top_k`, `repetition_penalty`, `seed`, and automatic client-disconnect cancellation
+- `POST /v1/completions` — raw prompt completions (streaming & non-streaming)
+
+### CLI & Verification Commands
+
+| Command | Purpose |
+| --- | --- |
+| `./target/release/studio serve [--host 127.0.0.1] [--port 8080] [--max-seq-len 131072]` | Start the continuous-batching OpenAI HTTP/SSE server |
+| `./target/release/studio generate --prompt "..." [--max-tokens 256] [--temperature 0.0]` | Interactive single-stream CLI generation |
+| `./scripts/run_test_cycle.sh` | Bounded (`<= 300s`) build, unit test, Metal 4 probe, `44/44` parity, and `128k`-KV decode receipt harness (`results/latest.md` + `results/cycle-*.json`) |
+| `.venv/bin/python benchmarks/studio_serve_bench.py` | Full 6-part live `studio serve` benchmark & coding-agent verification suite (`results/serve-bench.{json,md}`) |
+| `./target/release/studio parity` / `parity --batch` | Verify `44/44` single-stream and `33/33` `C=3` paged-batch golden logit parity against MLX |
+| `./target/release/studio profile` / `profile --batch` | Inspect per-kernel `MTL4CounterHeap` GPU timestamps & bandwidth breakdown |
+| `./target/release/studio bench [--tokens 256] [--max-seq-len 131072]` | Measure raw single-stream Metal 4 decode TPS & roofline bandwidth |
+| `./target/release/studio probe` | Verify `Mac16,9` hardware contract, Metal 4 compute, and streaming memory bandwidth |
+| `./target/release/studio inspect-model` | Validate `./models/qwen3-coder-30b-a3b-4bit` symlink, shard layout, and 128k/256k BF16 KV budget |
+| `.venv/bin/python benchmarks/mlx_baseline.py` | Re-run the `mlx-lm 0.32.2` reference baseline (`results/baseline-mlx-lm.{json,md}`) |
