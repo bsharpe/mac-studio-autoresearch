@@ -14,7 +14,7 @@ extern "C" {
 #define Q3_HIDDEN_DIM 2048
 #define Q3_VOCAB_SIZE 151936
 #define Q3_KV_BLOCK_SIZE 16
-#define Q3_MAX_BATCH_TOKENS 128
+#define Q3_MAX_BATCH_TOKENS 512
 #define Q3_MAX_BATCH_SEQS 16
 
 typedef struct StudioQwen3Engine StudioQwen3Engine;

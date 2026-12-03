@@ -315,6 +315,7 @@ fn cmd_profile_batch() -> Result<()> {
     let (mut engine, _) = loader::load_qwen3_engine(Path::new(&cwd), 36_864)?;
     let pt: Vec<u32> = (0..(36_864 / 16) as u32).collect();
     let toks128: Vec<u32> = (100..228).collect();
+    let toks512: Vec<u32> = (100..612).collect();
 
     // Warmup
     let _ = engine.prefill_chunk_paged(&toks128, 0, &pt, false)?;
@@ -323,6 +324,8 @@ fn cmd_profile_batch() -> Result<()> {
     let p_pre4k = engine.profile_batch_prefill(&toks128, 4096, &pt, false)?;
     // 2. Profile B=128 prefill @ pos=16384 (mid-32k)
     let p_pre16k = engine.profile_batch_prefill(&toks128, 16384, &pt, false)?;
+    // 2b. Profile B=512 prefill @ pos=16384 (mid-32k pure prefill chunk!)
+    let p_pre512_16k = engine.profile_batch_prefill(&toks512, 16384, &pt, false)?;
     // 3. Profile B=29 warm-prefix delta @ pos=32768
     let p_warm32k = engine.profile_batch_prefill(&toks128[..29], 32768, &pt, true)?;
     // 4. Profile C=4 batched decode @ pos=4096 (shared prefix!)
@@ -334,6 +337,7 @@ fn cmd_profile_batch() -> Result<()> {
     for (label, p, ntok) in [
         ("Prefill B=128 @ 4k", p_pre4k, 128.0),
         ("Prefill B=128 @ 16k", p_pre16k, 128.0),
+        ("Prefill B=512 @ 16k", p_pre512_16k, 512.0),
         ("Warm Delta B=29 @ 32k", p_warm32k, 29.0),
         ("Decode C=4 @ 4k", p_c4, 4.0),
         ("Decode C=1 @ 32k", p_c1_32k, 1.0),

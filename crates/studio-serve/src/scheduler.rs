@@ -270,7 +270,14 @@ fn run_scheduler_loop(
                 kv_mgr.release_blocks(&seq.page_table);
             } else {
                 let remaining = seq.prompt_len - seq.prefill_cursor;
-                let chunk_len = remaining.min(Q3_MAX_BATCH_TOKENS);
+                // Use full 512-token chunks during pure prefill (4x fewer MoE weight passes & full GPU waves),
+                // and keep 128-token chunks when interleaving with active decode streams to protect ITL.
+                let max_chunk = if active_decodes.is_empty() {
+                    Q3_MAX_BATCH_TOKENS
+                } else {
+                    128
+                };
+                let chunk_len = remaining.min(max_chunk);
                 let is_last = seq.prefill_cursor + chunk_len == seq.prompt_len;
                 let start_pos = seq.prefill_cursor as u32;
                 let chunk = &seq.tokens[seq.prefill_cursor..seq.prefill_cursor + chunk_len];

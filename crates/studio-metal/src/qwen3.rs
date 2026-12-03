@@ -7,7 +7,7 @@ pub const Q3_TRACE_SLOTS: usize = 8;
 pub const Q3_HIDDEN_DIM: usize = 2048;
 pub const Q3_VOCAB_SIZE: usize = 151_936;
 pub const Q3_KV_BLOCK_SIZE: usize = 16;
-pub const Q3_MAX_BATCH_TOKENS: usize = 128;
+pub const Q3_MAX_BATCH_TOKENS: usize = 512;
 pub const Q3_MAX_BATCH_SEQS: usize = 16;
 
 #[repr(C)]

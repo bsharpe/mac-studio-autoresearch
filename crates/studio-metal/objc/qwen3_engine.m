@@ -75,6 +75,7 @@ typedef struct {
     uint32_t max_blocks_per_seq;
     uint32_t num_splits;
     uint32_t is_single_seq_prefill;
+    uint32_t shared_blocks[4];
 } BatchAttnParams;
 
 @interface StudioWeightArenaHolder : NSObject
@@ -147,6 +148,8 @@ typedef struct {
 @property (nonatomic, strong) id<MTLBuffer> batchExpertCountsBuf; // [128] u32
 @property (nonatomic, strong) id<MTLBuffer> batchExpertOffsetsBuf;// [129] u32
 @property (nonatomic, strong) id<MTLBuffer> batchActiveExpertsBuf;// [129] u32
+@property (nonatomic, strong) id<MTLBuffer> batchMoeTileExpertBuf;// [320] u32
+@property (nonatomic, strong) id<MTLBuffer> batchMoeTileC0Buf;    // [320] u32
 @property (nonatomic, strong) id<MTLBuffer> batchSortedTokBuf;    // [128 * 8] u32
 @property (nonatomic, strong) id<MTLBuffer> batchSortedSlotBuf;   // [128 * 8] u32
 @property (nonatomic, strong) id<MTLBuffer> batchSortedWeightBuf; // [128 * 8] f32
@@ -182,18 +185,23 @@ typedef struct {
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchGemmQ4;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchGemmQ4Sgmm;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchGemmQ4SgmmM8;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoBatchGemmQ4SgmmM8N16;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchQkRopeKv;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchPrefillAttn;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchPrefillAttnSgmm;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchDecodeSplitKv;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchDecodeReduce;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchRouterQ8;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoBatchRouterQ8Sgmm;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchRouterTopk8;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchRouteBucket;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoBatchTopk8AndBucket;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchMoeGateUp;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchMoeGateUpSgmm;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoBatchMoeGateUpSgmmM32;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchMoeDown;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchMoeDownSgmm;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoBatchMoeDownSgmmM32;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchMoeReduce;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchArgmaxStage1;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchArgmax;
@@ -381,15 +389,17 @@ StudioQwen3Engine *studio_qwen3_engine_create(
         id<MTLBuffer> b_hn_buf = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_TOKENS * Q3_HIDDEN_DIM * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_qkv_buf = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_TOKENS * 5120u * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_attn_buf = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_TOKENS * 4096u * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_sm_buf = [device newBufferWithLength:(size_t)32u * 32u * 16u * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_sl_buf = [device newBufferWithLength:(size_t)32u * 32u * 16u * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_so_buf = [device newBufferWithLength:(size_t)32u * 32u * 16u * 128u * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_sm_buf = [device newBufferWithLength:(size_t)32u * 32u * 32u * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_sl_buf = [device newBufferWithLength:(size_t)32u * 32u * 32u * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_so_buf = [device newBufferWithLength:(size_t)32u * 32u * 32u * 128u * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_rlog_buf = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_TOKENS * 128u * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_tids_buf = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_TOKENS * 8u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_tw_buf = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_TOKENS * 8u * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_ecnt_buf = [device newBufferWithLength:128u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_eoff_buf = [device newBufferWithLength:129u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_aexp_buf = [device newBufferWithLength:129u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_mte_buf = [device newBufferWithLength:320u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_mtc_buf = [device newBufferWithLength:320u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_stok_buf = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_TOKENS * 8u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_sslot_buf = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_TOKENS * 8u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_sw_buf = [device newBufferWithLength:(size_t)Q3_MAX_BATCH_TOKENS * 8u * sizeof(float) options:MTLResourceStorageModeShared];
@@ -408,7 +418,7 @@ StudioQwen3Engine *studio_qwen3_engine_create(
             set_err(err_buf, err_buf_len, [NSString stringWithFormat:@"ResidencySet failed: %@", err.localizedDescription]);
             return NULL;
         }
-        id<MTLAllocation> all_allocs[54] = {
+        id<MTLAllocation> all_allocs[56] = {
             arena_h.buffer, k_cache, v_cache,
             h_buf, h_norm_buf, q_buf, k_buf, v_buf, attn_out_buf, router_logits_buf,
             topk_ids_buf, topk_w_buf, moe_act_buf, logits_buf, argmax_pv_buf, argmax_pi_buf,
@@ -417,10 +427,11 @@ StudioQwen3Engine *studio_qwen3_engine_create(
             b_tok_buf, b_pos_buf, b_seq_buf, b_lidx_buf, b_rope_buf, b_pt_buf,
             b_h_buf, b_hn_buf, b_qkv_buf, b_attn_buf, b_sm_buf, b_sl_buf, b_so_buf,
             b_rlog_buf, b_tids_buf, b_tw_buf, b_ecnt_buf, b_eoff_buf, b_aexp_buf,
+            b_mte_buf, b_mtc_buf,
             b_stok_buf, b_sslot_buf, b_sw_buf, b_mact_buf, b_mout_buf,
             b_logits_buf, b_apv_buf, b_api_buf, b_aout_buf
         };
-        [residency_set addAllocations:all_allocs count:54];
+        [residency_set addAllocations:all_allocs count:56];
         [residency_set commit];
         [residency_set requestResidency];
         [queue addResidencySet:residency_set];
@@ -495,6 +506,8 @@ StudioQwen3Engine *studio_qwen3_engine_create(
         h.batchExpertCountsBuf = b_ecnt_buf;
         h.batchExpertOffsetsBuf = b_eoff_buf;
         h.batchActiveExpertsBuf = b_aexp_buf;
+        h.batchMoeTileExpertBuf = b_mte_buf;
+        h.batchMoeTileC0Buf = b_mtc_buf;
         h.batchSortedTokBuf = b_stok_buf;
         h.batchSortedSlotBuf = b_sslot_buf;
         h.batchSortedWeightBuf = b_sw_buf;
@@ -529,18 +542,23 @@ StudioQwen3Engine *studio_qwen3_engine_create(
         h.psoBatchGemmQ4 = load_pso(device, lib, @"q3_batch_gemm_q4", err_buf, err_buf_len);
         h.psoBatchGemmQ4Sgmm = load_pso(device, lib, @"q3_batch_gemm_q4_sgmm", err_buf, err_buf_len);
         h.psoBatchGemmQ4SgmmM8 = load_pso(device, lib, @"q3_batch_gemm_q4_sgmm_m8", err_buf, err_buf_len);
+        h.psoBatchGemmQ4SgmmM8N16 = load_pso(device, lib, @"q3_batch_gemm_q4_sgmm_m8_n16", err_buf, err_buf_len);
         h.psoBatchQkRopeKv = load_pso(device, lib, @"q3_batch_qk_rope_kv_append", err_buf, err_buf_len);
         h.psoBatchPrefillAttn = load_pso(device, lib, @"q3_batch_prefill_gqa_attn", err_buf, err_buf_len);
         h.psoBatchPrefillAttnSgmm = load_pso(device, lib, @"q3_batch_prefill_gqa_sgmm", err_buf, err_buf_len);
         h.psoBatchDecodeSplitKv = load_pso(device, lib, @"q3_batch_decode_gqa_splitkv", err_buf, err_buf_len);
         h.psoBatchDecodeReduce = load_pso(device, lib, @"q3_batch_decode_gqa_reduce", err_buf, err_buf_len);
         h.psoBatchRouterQ8 = load_pso(device, lib, @"q3_batch_router_q8", err_buf, err_buf_len);
+        h.psoBatchRouterQ8Sgmm = load_pso(device, lib, @"q3_batch_router_q8_sgmm", err_buf, err_buf_len);
         h.psoBatchRouterTopk8 = load_pso(device, lib, @"q3_batch_router_topk8", err_buf, err_buf_len);
         h.psoBatchRouteBucket = load_pso(device, lib, @"q3_batch_route_bucket", err_buf, err_buf_len);
+        h.psoBatchTopk8AndBucket = load_pso(device, lib, @"q3_batch_topk8_and_bucket", err_buf, err_buf_len);
         h.psoBatchMoeGateUp = load_pso(device, lib, @"q3_batch_moe_gate_up_q4", err_buf, err_buf_len);
         h.psoBatchMoeGateUpSgmm = load_pso(device, lib, @"q3_batch_moe_gate_up_sgmm", err_buf, err_buf_len);
+        h.psoBatchMoeGateUpSgmmM32 = load_pso(device, lib, @"q3_batch_moe_gate_up_sgmm_m32", err_buf, err_buf_len);
         h.psoBatchMoeDown = load_pso(device, lib, @"q3_batch_moe_down_q4", err_buf, err_buf_len);
         h.psoBatchMoeDownSgmm = load_pso(device, lib, @"q3_batch_moe_down_sgmm", err_buf, err_buf_len);
+        h.psoBatchMoeDownSgmmM32 = load_pso(device, lib, @"q3_batch_moe_down_sgmm_m32", err_buf, err_buf_len);
         h.psoBatchMoeReduce = load_pso(device, lib, @"q3_batch_moe_reduce", err_buf, err_buf_len);
         h.psoBatchArgmaxStage1 = load_pso(device, lib, @"q3_batch_argmax_stage1", err_buf, err_buf_len);
         h.psoBatchArgmax = load_pso(device, lib, @"q3_batch_argmax_f32", err_buf, err_buf_len);
@@ -549,10 +567,10 @@ StudioQwen3Engine *studio_qwen3_engine_create(
             !h.psoGqaAttn || !h.psoGqaSplitKv || !h.psoGqaSplitKvReduce || !h.psoRouterGemv || !h.psoRouterQ8 ||
             !h.psoMoeGateUp || !h.psoMoeDown || !h.psoArgmaxStage1 || !h.psoArgmax || !h.psoCopyTrace ||
             !h.psoBatchEmbed || !h.psoBatchRmsNorm || !h.psoBatchFinalRmsNorm || !h.psoBatchGemmQ4 ||
-            !h.psoBatchGemmQ4Sgmm || !h.psoBatchGemmQ4SgmmM8 || !h.psoBatchQkRopeKv ||
+            !h.psoBatchGemmQ4Sgmm || !h.psoBatchGemmQ4SgmmM8 || !h.psoBatchGemmQ4SgmmM8N16 || !h.psoBatchQkRopeKv ||
             !h.psoBatchPrefillAttn || !h.psoBatchPrefillAttnSgmm || !h.psoBatchDecodeSplitKv ||
-            !h.psoBatchDecodeReduce || !h.psoBatchRouterQ8 || !h.psoBatchRouterTopk8 || !h.psoBatchRouteBucket ||
-            !h.psoBatchMoeGateUp || !h.psoBatchMoeGateUpSgmm || !h.psoBatchMoeDown || !h.psoBatchMoeDownSgmm ||
+            !h.psoBatchDecodeReduce || !h.psoBatchRouterQ8 || !h.psoBatchRouterQ8Sgmm || !h.psoBatchRouterTopk8 || !h.psoBatchRouteBucket || !h.psoBatchTopk8AndBucket ||
+            !h.psoBatchMoeGateUp || !h.psoBatchMoeGateUpSgmm || !h.psoBatchMoeGateUpSgmmM32 || !h.psoBatchMoeDown || !h.psoBatchMoeDownSgmm || !h.psoBatchMoeDownSgmmM32 ||
             !h.psoBatchMoeReduce || !h.psoBatchArgmaxStage1 || !h.psoBatchArgmax) {
             return NULL;
         }
@@ -721,7 +739,7 @@ static NSUInteger encode_forward_into_slot(
         //        Use single-dispatch 32-TG kernel for pos < 512 (202+ tok/s!), and 8x-DRAM-saving
         //        GQA-grouped Split-KV FlashDecoding for long context (pos >= 512, e.g. 32k!).
         uint32_t num_splits = (pos >= 512u) ? ((pos + 255u) / 256u) : 1u;
-        if (num_splits > Q3_MAX_DECODE_SPLITS) num_splits = Q3_MAX_DECODE_SPLITS;
+        if (num_splits > 60u) num_splits = 60u;
         AttnParams attn_p = {
             .pos = pos,
             .layer_idx = l,
@@ -762,7 +780,7 @@ static NSUInteger encode_forward_into_slot(
             [h.argTable setAddress:h.splitOBuf.gpuAddress atIndex:11];
             [h.argTable setAddress:attn_p_addr atIndex:12];
             [enc setArgumentTable:h.argTable];
-            [enc dispatchThreadgroups:MTLSizeMake(4, num_splits, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(4, num_splits, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             barrier_dispatch(enc);
 
             [enc setComputePipelineState:h.psoGqaSplitKvReduce];
@@ -1282,17 +1300,48 @@ static int run_batch_impl(
         uint32_t vocab_sz = Q3_VOCAB_SIZE;
         uint64_t vocab_p_addr = push_uniform(u_ptr, u_gpu, &u_cur, &vocab_sz, sizeof(vocab_sz));
 
+        uint32_t b_tiles4 = (B + 3u) / 4u;
         uint32_t b_tiles8 = (B + 7u) / 8u;
         uint32_t b_tiles32 = (B + 31u) / 32u;
         uint32_t max_active_experts = (B * 8u < 128u) ? (B * 8u) : 128u;
+        uint32_t max_moe_tiles32 = 128u + (B * 8u) / 32u;
+        if (max_moe_tiles32 > B * 8u) max_moe_tiles32 = B * 8u;
         bool use_sgmm_linear = (B > 8u);
         bool use_sgmm_moe = (B >= 16u);
-        uint32_t num_splits = (max_pos + 256u) / 256u;
+        bool use_sgmm_moe_m32 = (B >= 128u);
+        uint32_t num_splits = (max_pos + 128u) / 128u;
         if (num_splits < 1u) num_splits = 1u;
-        if (num_splits > 16u) num_splits = 16u;
+        if (num_splits > 32u) num_splits = 32u;
         uint32_t prefill_splits = (B <= 32u && max_pos >= 512u) ? ((max_pos + 1023u) / 1024u) : 1u;
-        if (prefill_splits > 16u) prefill_splits = 16u;
+        if (prefill_splits > 32u) prefill_splits = 32u;
         float attn_scale = 1.0f / sqrtf(128.0f);
+
+        // Compute common leading shared-prefix full KV blocks per 4-stream decode group (O(blocks), <1us)
+        uint32_t shared_blk_groups[4] = { 0u, 0u, 0u, 0u };
+        if (!desc->is_single_seq_prefill) {
+            uint32_t num_grps = (B + 3u) / 4u;
+            for (uint32_t g = 0u; g < num_grps && g < 4u; ++g) {
+                uint32_t b0 = g * 4u;
+                uint32_t n_seq = (B - b0 < 4u) ? (B - b0) : 4u;
+                uint32_t min_full = (desc->positions[b0] + 1u) >> 4;
+                for (uint32_t s = 1u; s < n_seq; ++s) {
+                    uint32_t fb = (desc->positions[b0 + s] + 1u) >> 4;
+                    if (fb < min_full) min_full = fb;
+                }
+                const uint32_t *pt0 = desc->seq_page_tables + (size_t)desc->seq_ids[b0] * (size_t)desc->page_table_stride;
+                uint32_t sb = 0u;
+                for (; sb < min_full; ++sb) {
+                    uint32_t p0 = pt0[sb];
+                    bool match = true;
+                    for (uint32_t s = 1u; s < n_seq; ++s) {
+                        const uint32_t *pts = desc->seq_page_tables + (size_t)desc->seq_ids[b0 + s] * (size_t)desc->page_table_stride;
+                        if (pts[sb] != p0) { match = false; break; }
+                    }
+                    if (!match) break;
+                }
+                shared_blk_groups[g] = sb;
+            }
+        }
 
         Q3ModelAddrs addrs = h.addrs;
         uint64_t bh_addr = h.batchHBuf.gpuAddress;
@@ -1326,18 +1375,18 @@ static int run_batch_impl(
         for (uint32_t l = 0; l < Q3_NUM_LAYERS; ++l) {
             const Q3LayerAddrs *L = &addrs.layers[l];
 
-            // 2a. Input RMSNorm
+            // 2a. Input RMSNorm (vectorized 1-barrier 128 threads)
             [enc setComputePipelineState:h.psoBatchRmsNorm];
             [h.argTable setAddress:bh_addr atIndex:0];
             [h.argTable setAddress:L->input_layernorm atIndex:1];
             [h.argTable setAddress:bhn_addr atIndex:2];
             [h.argTable setAddress:rms_p_addr atIndex:3];
             [enc setArgumentTable:h.argTable];
-            [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             barrier_dispatch(enc);
             PROF_TS();
 
-            // 2b. Batched QKV 4-bit GEMM [5120, 2048] (simdgroup_matrix M=32 for B>8, M=8 for B<=8!)
+            // 2b. Batched QKV 4-bit GEMM [5120, 2048] (SGMM M=32 for B>8, M=8 N=16 for B<=8!)
             if (use_sgmm_linear) {
                 [enc setComputePipelineState:h.psoBatchGemmQ4Sgmm];
                 [h.argTable setAddress:L->q_proj.weight atIndex:0];
@@ -1348,14 +1397,14 @@ static int run_batch_impl(
                 [enc setArgumentTable:h.argTable];
                 [enc dispatchThreadgroups:MTLSizeMake(5120u / 32u, b_tiles32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
-                [enc setComputePipelineState:h.psoBatchGemmQ4SgmmM8];
+                [enc setComputePipelineState:h.psoBatchGemmQ4SgmmM8N16];
                 [h.argTable setAddress:L->q_proj.weight atIndex:0];
                 [h.argTable setAddress:L->q_proj.scales atIndex:1];
                 [h.argTable setAddress:bhn_addr atIndex:2];
                 [h.argTable setAddress:bqkv_addr atIndex:3];
                 [h.argTable setAddress:qkv_gemm_p_addr atIndex:4];
                 [enc setArgumentTable:h.argTable];
-                [enc dispatchThreadgroups:MTLSizeMake(5120u / 32u, b_tiles8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(5120u / 16u, b_tiles8, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             }
             barrier_dispatch(enc);
             PROF_TS();
@@ -1394,7 +1443,8 @@ static int run_batch_impl(
                 .batch_size = B,
                 .max_blocks_per_seq = max_blocks,
                 .num_splits = active_splits,
-                .is_single_seq_prefill = desc->is_single_seq_prefill ? 1u : 0u
+                .is_single_seq_prefill = desc->is_single_seq_prefill ? 1u : 0u,
+                .shared_blocks = { shared_blk_groups[0], shared_blk_groups[1], shared_blk_groups[2], shared_blk_groups[3] }
             };
             uint64_t attn_p_addr = push_uniform(u_ptr, u_gpu, &u_cur, &attn_p, sizeof(attn_p));
             if (desc->is_single_seq_prefill && B >= 2u) {
@@ -1410,7 +1460,7 @@ static int run_batch_impl(
                 [h.argTable setAddress:h.batchSplitOBuf.gpuAddress atIndex:8];
                 [h.argTable setAddress:attn_p_addr atIndex:9];
                 [enc setArgumentTable:h.argTable];
-                [enc dispatchThreadgroups:MTLSizeMake(4, b_tiles8, prefill_splits) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(4, b_tiles4, prefill_splits) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 barrier_dispatch(enc);
 
                 if (prefill_splits > 1u) {
@@ -1437,7 +1487,7 @@ static int run_batch_impl(
                 [h.argTable setAddress:h.batchSplitOBuf.gpuAddress atIndex:8];
                 [h.argTable setAddress:attn_p_addr atIndex:9];
                 [enc setArgumentTable:h.argTable];
-                [enc dispatchThreadgroups:MTLSizeMake(4, num_splits, B) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(4, num_splits, b_tiles4) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 barrier_dispatch(enc);
 
                 [enc setComputePipelineState:h.psoBatchDecodeReduce];
@@ -1452,7 +1502,7 @@ static int run_batch_impl(
             }
             PROF_TS();
 
-            // 2e. Batched o_proj + residual add (simdgroup_matrix M=32 for B>8, M=8 for B<=8!)
+            // 2e. Batched o_proj + residual add (SGMM M=32 for B>8, M=8 N=16 for B<=8!)
             if (use_sgmm_linear) {
                 [enc setComputePipelineState:h.psoBatchGemmQ4Sgmm];
                 [h.argTable setAddress:L->o_proj.weight atIndex:0];
@@ -1463,65 +1513,106 @@ static int run_batch_impl(
                 [enc setArgumentTable:h.argTable];
                 [enc dispatchThreadgroups:MTLSizeMake(2048u / 32u, b_tiles32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
-                [enc setComputePipelineState:h.psoBatchGemmQ4SgmmM8];
+                [enc setComputePipelineState:h.psoBatchGemmQ4SgmmM8N16];
                 [h.argTable setAddress:L->o_proj.weight atIndex:0];
                 [h.argTable setAddress:L->o_proj.scales atIndex:1];
                 [h.argTable setAddress:battn_addr atIndex:2];
                 [h.argTable setAddress:bh_addr atIndex:3];
                 [h.argTable setAddress:o_gemm_p_addr atIndex:4];
                 [enc setArgumentTable:h.argTable];
-                [enc dispatchThreadgroups:MTLSizeMake(2048u / 32u, b_tiles8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(2048u / 16u, b_tiles8, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             }
             barrier_dispatch(enc);
             PROF_TS();
 
-            // 2f. Post-attention RMSNorm
+            // 2f. Post-attention RMSNorm (vectorized 1-barrier 128 threads)
             [enc setComputePipelineState:h.psoBatchRmsNorm];
             [h.argTable setAddress:bh_addr atIndex:0];
             [h.argTable setAddress:L->post_attention_layernorm atIndex:1];
             [h.argTable setAddress:bhn_addr atIndex:2];
             [h.argTable setAddress:rms_p_addr atIndex:3];
             [enc setArgumentTable:h.argTable];
-            [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             barrier_dispatch(enc);
             PROF_TS();
 
-            // 2g. Router + Top-8 + Bucket Sort
-            [enc setComputePipelineState:h.psoBatchRouterQ8];
-            [h.argTable setAddress:L->router_gate.weight atIndex:0];
-            [h.argTable setAddress:L->router_gate.scales atIndex:1];
-            [h.argTable setAddress:bhn_addr atIndex:2];
-            [h.argTable setAddress:h.batchRouterLogitsBuf.gpuAddress atIndex:3];
-            [h.argTable setAddress:b_size_addr atIndex:4];
-            [enc setArgumentTable:h.argTable];
-            [enc dispatchThreadgroups:MTLSizeMake(128, b_tiles8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            // 2g. Router + Top-8 + Bucket Sort (hardware simdgroup_matrix router for B >= 64!)
+            if (B >= 64u) {
+                [enc setComputePipelineState:h.psoBatchRouterQ8Sgmm];
+                [h.argTable setAddress:L->router_gate.weight atIndex:0];
+                [h.argTable setAddress:L->router_gate.scales atIndex:1];
+                [h.argTable setAddress:bhn_addr atIndex:2];
+                [h.argTable setAddress:h.batchRouterLogitsBuf.gpuAddress atIndex:3];
+                [h.argTable setAddress:b_size_addr atIndex:4];
+                [enc setArgumentTable:h.argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(4, b_tiles32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                [enc setComputePipelineState:h.psoBatchRouterQ8];
+                [h.argTable setAddress:L->router_gate.weight atIndex:0];
+                [h.argTable setAddress:L->router_gate.scales atIndex:1];
+                [h.argTable setAddress:bhn_addr atIndex:2];
+                [h.argTable setAddress:h.batchRouterLogitsBuf.gpuAddress atIndex:3];
+                [h.argTable setAddress:b_size_addr atIndex:4];
+                [enc setArgumentTable:h.argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(128, b_tiles8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
             barrier_dispatch(enc);
 
-            [enc setComputePipelineState:h.psoBatchRouterTopk8];
-            [h.argTable setAddress:h.batchRouterLogitsBuf.gpuAddress atIndex:0];
-            [h.argTable setAddress:h.batchTopkIdsBuf.gpuAddress atIndex:1];
-            [h.argTable setAddress:h.batchTopkWeightsBuf.gpuAddress atIndex:2];
-            [enc setArgumentTable:h.argTable];
-            [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            barrier_dispatch(enc);
+            if (B <= 16u) {
+                [enc setComputePipelineState:h.psoBatchTopk8AndBucket];
+                [h.argTable setAddress:h.batchRouterLogitsBuf.gpuAddress atIndex:0];
+                [h.argTable setAddress:h.batchExpertCountsBuf.gpuAddress atIndex:1];
+                [h.argTable setAddress:h.batchExpertOffsetsBuf.gpuAddress atIndex:2];
+                [h.argTable setAddress:h.batchSortedTokBuf.gpuAddress atIndex:3];
+                [h.argTable setAddress:h.batchSortedSlotBuf.gpuAddress atIndex:4];
+                [h.argTable setAddress:h.batchSortedWeightBuf.gpuAddress atIndex:5];
+                [h.argTable setAddress:b_size_addr atIndex:6];
+                [h.argTable setAddress:h.batchActiveExpertsBuf.gpuAddress atIndex:7];
+                [enc setArgumentTable:h.argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                barrier_dispatch(enc);
+            } else {
+                [enc setComputePipelineState:h.psoBatchRouterTopk8];
+                [h.argTable setAddress:h.batchRouterLogitsBuf.gpuAddress atIndex:0];
+                [h.argTable setAddress:h.batchTopkIdsBuf.gpuAddress atIndex:1];
+                [h.argTable setAddress:h.batchTopkWeightsBuf.gpuAddress atIndex:2];
+                [enc setArgumentTable:h.argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                barrier_dispatch(enc);
 
-            [enc setComputePipelineState:h.psoBatchRouteBucket];
-            [h.argTable setAddress:h.batchTopkIdsBuf.gpuAddress atIndex:0];
-            [h.argTable setAddress:h.batchTopkWeightsBuf.gpuAddress atIndex:1];
-            [h.argTable setAddress:h.batchExpertCountsBuf.gpuAddress atIndex:2];
-            [h.argTable setAddress:h.batchExpertOffsetsBuf.gpuAddress atIndex:3];
-            [h.argTable setAddress:h.batchSortedTokBuf.gpuAddress atIndex:4];
-            [h.argTable setAddress:h.batchSortedSlotBuf.gpuAddress atIndex:5];
-            [h.argTable setAddress:h.batchSortedWeightBuf.gpuAddress atIndex:6];
-            [h.argTable setAddress:b_size_addr atIndex:7];
-            [h.argTable setAddress:h.batchActiveExpertsBuf.gpuAddress atIndex:8];
-            [enc setArgumentTable:h.argTable];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            barrier_dispatch(enc);
+                [enc setComputePipelineState:h.psoBatchRouteBucket];
+                [h.argTable setAddress:h.batchTopkIdsBuf.gpuAddress atIndex:0];
+                [h.argTable setAddress:h.batchTopkWeightsBuf.gpuAddress atIndex:1];
+                [h.argTable setAddress:h.batchExpertCountsBuf.gpuAddress atIndex:2];
+                [h.argTable setAddress:h.batchExpertOffsetsBuf.gpuAddress atIndex:3];
+                [h.argTable setAddress:h.batchSortedTokBuf.gpuAddress atIndex:4];
+                [h.argTable setAddress:h.batchSortedSlotBuf.gpuAddress atIndex:5];
+                [h.argTable setAddress:h.batchSortedWeightBuf.gpuAddress atIndex:6];
+                [h.argTable setAddress:b_size_addr atIndex:7];
+                [h.argTable setAddress:h.batchActiveExpertsBuf.gpuAddress atIndex:8];
+                [h.argTable setAddress:h.batchMoeTileExpertBuf.gpuAddress atIndex:9];
+                [h.argTable setAddress:h.batchMoeTileC0Buf.gpuAddress atIndex:10];
+                [enc setArgumentTable:h.argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                barrier_dispatch(enc);
+            }
             PROF_TS();
 
-            // 2h. Grouped MoE Gate+Up+SiLU (simdgroup_matrix for prefill B>=16, low-reg for decode!)
-            if (use_sgmm_moe) {
+            // 2h. Grouped MoE Gate+Up+SiLU (load-balanced BM=32 bf16 SGMM for B>=64, BM=8 SGMM for B=16..63!)
+            if (use_sgmm_moe_m32) {
+                [enc setComputePipelineState:h.psoBatchMoeGateUpSgmmM32];
+                [h.argTable setAddress:L->moe_gate_proj.weight atIndex:0];
+                [h.argTable setAddress:L->moe_gate_proj.scales atIndex:1];
+                [h.argTable setAddress:bhn_addr atIndex:2];
+                [h.argTable setAddress:h.batchExpertCountsBuf.gpuAddress atIndex:3];
+                [h.argTable setAddress:h.batchExpertOffsetsBuf.gpuAddress atIndex:4];
+                [h.argTable setAddress:h.batchSortedTokBuf.gpuAddress atIndex:5];
+                [h.argTable setAddress:h.batchMoeActBuf.gpuAddress atIndex:6];
+                [h.argTable setAddress:h.batchMoeTileExpertBuf.gpuAddress atIndex:7];
+                [h.argTable setAddress:h.batchMoeTileC0Buf.gpuAddress atIndex:8];
+                [enc setArgumentTable:h.argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(768u / 32u, max_moe_tiles32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (use_sgmm_moe) {
                 [enc setComputePipelineState:h.psoBatchMoeGateUpSgmm];
                 [h.argTable setAddress:L->moe_gate_proj.weight atIndex:0];
                 [h.argTable setAddress:L->moe_gate_proj.scales atIndex:1];
@@ -1549,8 +1640,23 @@ static int run_batch_impl(
             barrier_dispatch(enc);
             PROF_TS();
 
-            // 2i. Grouped MoE Down + Residual Reduce (simdgroup_matrix for prefill B>=16!)
-            if (use_sgmm_moe) {
+            // 2i. Grouped MoE Down + Residual Reduce (load-balanced BM=32 bf16 SGMM for B>=64!)
+            if (use_sgmm_moe_m32) {
+                [enc setComputePipelineState:h.psoBatchMoeDownSgmmM32];
+                [h.argTable setAddress:L->moe_down_proj.weight atIndex:0];
+                [h.argTable setAddress:L->moe_down_proj.scales atIndex:1];
+                [h.argTable setAddress:h.batchMoeActBuf.gpuAddress atIndex:2];
+                [h.argTable setAddress:h.batchExpertCountsBuf.gpuAddress atIndex:3];
+                [h.argTable setAddress:h.batchExpertOffsetsBuf.gpuAddress atIndex:4];
+                [h.argTable setAddress:h.batchSortedTokBuf.gpuAddress atIndex:5];
+                [h.argTable setAddress:h.batchSortedSlotBuf.gpuAddress atIndex:6];
+                [h.argTable setAddress:h.batchSortedWeightBuf.gpuAddress atIndex:7];
+                [h.argTable setAddress:h.batchMoeOutBuf.gpuAddress atIndex:8];
+                [h.argTable setAddress:h.batchMoeTileExpertBuf.gpuAddress atIndex:9];
+                [h.argTable setAddress:h.batchMoeTileC0Buf.gpuAddress atIndex:10];
+                [enc setArgumentTable:h.argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(2048u / 64u, max_moe_tiles32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (use_sgmm_moe) {
                 [enc setComputePipelineState:h.psoBatchMoeDownSgmm];
                 [h.argTable setAddress:L->moe_down_proj.weight atIndex:0];
                 [h.argTable setAddress:L->moe_down_proj.scales atIndex:1];
@@ -1585,7 +1691,7 @@ static int run_batch_impl(
             [h.argTable setAddress:h.batchMoeOutBuf.gpuAddress atIndex:0];
             [h.argTable setAddress:bh_addr atIndex:1];
             [enc setArgumentTable:h.argTable];
-            [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             barrier_dispatch(enc);
             PROF_TS();
         }
@@ -1611,16 +1717,30 @@ static int run_batch_impl(
                 .y_stride = Q3_VOCAB_SIZE
             };
             uint64_t lm_p_addr = push_uniform(u_ptr, u_gpu, &u_cur, &lm_p, sizeof(lm_p));
-            uint32_t lm_tiles8 = (num_logits + 7u) / 8u;
-            uint32_t lm_tgs = (Q3_VOCAB_SIZE + 31u) / 32u;
-            [enc setComputePipelineState:h.psoBatchGemmQ4SgmmM8];
-            [h.argTable setAddress:addrs.lm_head.weight atIndex:0];
-            [h.argTable setAddress:addrs.lm_head.scales atIndex:1];
-            [h.argTable setAddress:bhn_addr atIndex:2];
-            [h.argTable setAddress:h.batchLogitsBuf.gpuAddress atIndex:3];
-            [h.argTable setAddress:lm_p_addr atIndex:4];
-            [enc setArgumentTable:h.argTable];
-            [enc dispatchThreadgroups:MTLSizeMake(lm_tgs, lm_tiles8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (num_logits == 1u) {
+                GemvQ4Params lm_gemv_p = { .out_rows = Q3_VOCAB_SIZE, .in_cols = 2048u, .add_residual = 0u };
+                uint64_t lm_gp_addr = push_uniform(u_ptr, u_gpu, &u_cur, &lm_gemv_p, sizeof(lm_gemv_p));
+                uint32_t lm_tgs = (Q3_VOCAB_SIZE + 15u) / 16u;
+                [enc setComputePipelineState:h.psoGemvQ4];
+                [h.argTable setAddress:addrs.lm_head.weight atIndex:0];
+                [h.argTable setAddress:addrs.lm_head.scales atIndex:1];
+                [h.argTable setAddress:bhn_addr atIndex:2];
+                [h.argTable setAddress:h.batchLogitsBuf.gpuAddress atIndex:3];
+                [h.argTable setAddress:lm_gp_addr atIndex:4];
+                [enc setArgumentTable:h.argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(lm_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                uint32_t lm_tiles8 = (num_logits + 7u) / 8u;
+                uint32_t lm_tgs = (Q3_VOCAB_SIZE + 31u) / 32u;
+                [enc setComputePipelineState:h.psoBatchGemmQ4SgmmM8];
+                [h.argTable setAddress:addrs.lm_head.weight atIndex:0];
+                [h.argTable setAddress:addrs.lm_head.scales atIndex:1];
+                [h.argTable setAddress:bhn_addr atIndex:2];
+                [h.argTable setAddress:h.batchLogitsBuf.gpuAddress atIndex:3];
+                [h.argTable setAddress:lm_p_addr atIndex:4];
+                [enc setArgumentTable:h.argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(lm_tgs, lm_tiles8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
             barrier_dispatch(enc);
             PROF_TS();
 
