@@ -1011,12 +1011,13 @@ fn cmd_qwen4_parity(json_mode: bool, model_name: &str) -> Result<()> {
             report.max_topk_logit_abs_err
         );
         println!(
-            "  Prefill-vs-Decode Parity:  {} (cos={:.6}, max_abs_err={:.5}) | Sparse Indexer: {}/{} layers exact",
+            "  Prefill-vs-Decode Parity:  {} (cos={:.6}, max_abs_err={:.5}) | Sparse Indexer: {}/{} layers exact (min_overlap={}/512)",
             if report.prefill_vs_decode_passed { "PASS" } else { "FAIL" },
             report.prefill_vs_decode_cos,
             report.prefill_vs_decode_max_abs_err,
             report.sparse_indexer_layers_exact,
-            report.sparse_indexer_layers_checked
+            report.sparse_indexer_layers_checked,
+            report.min_sparse_indexer_overlap
         );
         for c in &report.cases {
             println!(
@@ -1050,6 +1051,9 @@ fn cmd_qwen4_parity(json_mode: bool, model_name: &str) -> Result<()> {
                         id.sample_extra
                     );
                 }
+            }
+            for hs in &c.high_err_steps {
+                println!("    HIGH_ERR: {hs}");
             }
             if let Some(ref m) = c.first_mismatch {
                 println!("    FIRST MISMATCH: {m}");
