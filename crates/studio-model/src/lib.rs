@@ -1,3 +1,5 @@
+pub mod qwen4;
+
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -6,14 +8,112 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use thiserror::Error;
 
+pub use qwen4::{
+    QWEN4_DELTANET_SSM_BYTES_PER_SEQ, QWEN4_FULL_HEAD_DIM, QWEN4_FULL_KV_HEADS,
+    QWEN4_FULL_Q_HEADS, QWEN4_HC_COUNT, QWEN4_HC_DIM, QWEN4_HC_LOWRANK, QWEN4_HIDDEN_SIZE,
+    QWEN4_INDEXER_BUDGET, QWEN4_INDEXER_CACHE_BYTES_PER_TOKEN_BF16, QWEN4_INDEXER_COMPRESS_RATIO,
+    QWEN4_INDEXER_HEAD_DIM, QWEN4_INDEXER_KV_HEADS, QWEN4_INDEXER_N_HEADS,
+    QWEN4_KV_BYTES_PER_TOKEN_FP16, QWEN4_LINEAR_CONV_KERNEL, QWEN4_LINEAR_K_HEAD_DIM,
+    QWEN4_LINEAR_K_HEADS, QWEN4_LINEAR_V_HEAD_DIM, QWEN4_LINEAR_V_HEADS,
+    QWEN4_MOE_INTERMEDIATE_SIZE, QWEN4_NUM_EXPERTS, QWEN4_NUM_FULL_LAYERS, QWEN4_NUM_LAYERS,
+    QWEN4_NUM_LINEAR_LAYERS, QWEN4_PLE_CONV_DILATION, QWEN4_PLE_CONV_KERNEL,
+    QWEN4_PLE_DEFAULT_SEED, QWEN4_PLE_EMBED_DIM, QWEN4_PLE_EOS_TOKEN_ID, QWEN4_PLE_HEAD_DIM,
+    QWEN4_PLE_MULTIPLIERS_SEED_1234, QWEN4_PLE_NGRAM_PRIMES, QWEN4_PLE_NGRAM_TABLES,
+    QWEN4_SHARED_EXPERT_INTERMEDIATE_SIZE, QWEN4_TOP_K, QWEN4_VOCAB_SIZE, Qwen4LayerType,
+    Qwen4MappedCheckpoint, Qwen4MemoryBudget, Qwen4ModelInspection, Qwen4MoeConfig,
+    Qwen4PleNgramTableMeta, Qwen4PleTokenHistory, Qwen4QuantizationConfig, Qwen4RopeParameters,
+    Qwen4SchemaSummary, Qwen4TextConfig, compute_qwen4_memory_budget, dequant_q4_row_128,
+    is_qwen4_active_gpu_tensor, is_qwen4_ple_ngram_tensor, is_qwen4_vision_tensor,
+    qwen4_ple_ngram_rows, validate_qwen4_contract, validate_qwen4_text_schema,
+};
+
+pub const DEFAULT_MODEL_NAME: &str = "qwen3-coder-30b-a3b-4bit";
 pub const QWEN3_CODER_30B_A3B_MODEL_LINK: &str = "models/qwen3-coder-30b-a3b-4bit";
 pub const QWEN3_DRAFT_0_6B_MODEL_LINK: &str = "models/qwen3-0.6b-4bit";
+pub const QWEN4_35B_A3B_MODEL_NAME: &str = "qwen4-35b-a3b-4bit";
 pub const MIN_CONTEXT_FLOOR: usize = 131_072;
 pub const MAX_CONTEXT_SUPPORTED: usize = 262_144;
 pub const PEAK_UNIFIED_BW_GBPS: f64 = 546.0;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelFamily {
+    Qwen3Moe,
+    Qwen4Moe,
+}
+
+/// Validates that a `--model <name>` argument is a single symlink name directly under `./models/`
+/// (no path separators, no `.` or `..`, no empty string).
+pub fn validate_model_name(model_name: &str) -> Result<(), ModelError> {
+    if model_name.is_empty()
+        || model_name == "."
+        || model_name == ".."
+        || model_name.contains('/')
+        || model_name.contains('\\')
+        || model_name.contains('\0')
+    {
+        return Err(ModelError::InvalidModelName(model_name.to_string()));
+    }
+    Ok(())
+}
+
+/// Resolves `./models/<model_name>` relative to `repo_root`, strictly enforcing the zero-config
+/// symlink-only contract (must exist, must be a symlink, and must resolve to a directory).
+pub fn resolve_model_symlink(
+    repo_root: &Path,
+    model_name: &str,
+) -> Result<(PathBuf, PathBuf), ModelError> {
+    validate_model_name(model_name)?;
+    let link_path = repo_root.join("models").join(model_name);
+    let meta =
+        fs::symlink_metadata(&link_path).map_err(|_| ModelError::Missing(link_path.clone()))?;
+    if !meta.file_type().is_symlink() {
+        return Err(ModelError::NotASymlink(link_path));
+    }
+    let resolved_path =
+        fs::canonicalize(&link_path).map_err(|_| ModelError::BrokenSymlink(link_path.clone()))?;
+    if !resolved_path.is_dir() {
+        return Err(ModelError::BrokenSymlink(link_path));
+    }
+    Ok((link_path, resolved_path))
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelTypeProbe {
+    model_type: String,
+}
+
+/// Inspects `./models/<model_name>/config.json` to determine whether the checkpoint is Qwen3-MoE
+/// or Qwen4-MoE, enforcing the symlink-only contract first.
+pub fn detect_model_family(
+    repo_root: &Path,
+    model_name: &str,
+) -> Result<ModelFamily, ModelError> {
+    let (link_path, _) = resolve_model_symlink(repo_root, model_name)?;
+    let cfg_path = link_path.join("config.json");
+    let cfg_raw = fs::read_to_string(&cfg_path).map_err(|source| ModelError::Io {
+        path: cfg_path.clone(),
+        source,
+    })?;
+    let probe: ModelTypeProbe =
+        serde_json::from_str(&cfg_raw).map_err(|source| ModelError::Json {
+            path: cfg_path.clone(),
+            source,
+        })?;
+    match probe.model_type.as_str() {
+        "qwen3_moe" => Ok(ModelFamily::Qwen3Moe),
+        "qwen4_moe" | "qwen4_moe_text" => Ok(ModelFamily::Qwen4Moe),
+        other => Err(ModelError::ContractViolation(format!(
+            "unsupported model_type '{other}' in '{}'; expected 'qwen3_moe' or 'qwen4_moe'",
+            cfg_path.display()
+        ))),
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ModelError {
+    #[error("invalid model name '{0}'; pass a single symlink name under ./models/<name> (no paths)")]
+    InvalidModelName(String),
     #[error("model path '{0}' does not exist; create the required symlink (see models/README.md)")]
     Missing(PathBuf),
     #[error("model path '{0}' must be a symlink, not a regular directory or file")]
@@ -65,8 +165,8 @@ pub struct QuantizationConfig {
 }
 
 #[derive(Debug, Deserialize)]
-struct SafetensorsIndex {
-    weight_map: HashMap<String, String>,
+pub(crate) struct SafetensorsIndex {
+    pub(crate) weight_map: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -112,6 +212,7 @@ pub struct ModelInspection {
 }
 
 pub struct Qwen3MappedCheckpoint {
+    pub model_name: String,
     pub symlink_path: PathBuf,
     pub resolved_path: PathBuf,
     pub config: Qwen3MoeConfig,
@@ -122,17 +223,16 @@ pub struct Qwen3MappedCheckpoint {
 impl Qwen3MappedCheckpoint {
     /// Opens and validates `./models/qwen3-coder-30b-a3b-4bit` relative to `repo_root`.
     pub fn open_from_repo_root(repo_root: &Path) -> Result<Self, ModelError> {
+        Self::open_model_from_repo_root(repo_root, DEFAULT_MODEL_NAME)
+    }
+
+    /// Opens and validates `./models/<model_name>` relative to `repo_root` as a Qwen3-MoE checkpoint.
+    pub fn open_model_from_repo_root(
+        repo_root: &Path,
+        model_name: &str,
+    ) -> Result<Self, ModelError> {
         let t0 = Instant::now();
-        let link_path = repo_root.join(QWEN3_CODER_30B_A3B_MODEL_LINK);
-        let meta = fs::symlink_metadata(&link_path).map_err(|_| ModelError::Missing(link_path.clone()))?;
-        if !meta.file_type().is_symlink() {
-            return Err(ModelError::NotASymlink(link_path));
-        }
-        let resolved_path =
-            fs::canonicalize(&link_path).map_err(|_| ModelError::BrokenSymlink(link_path.clone()))?;
-        if !resolved_path.is_dir() {
-            return Err(ModelError::BrokenSymlink(link_path));
-        }
+        let (link_path, resolved_path) = resolve_model_symlink(repo_root, model_name)?;
 
         let cfg_path = link_path.join("config.json");
         let cfg_raw = fs::read_to_string(&cfg_path).map_err(|source| ModelError::Io {
@@ -222,6 +322,7 @@ impl Qwen3MappedCheckpoint {
 
         let mmap_load_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(Self {
+            model_name: model_name.to_string(),
             symlink_path: link_path,
             resolved_path,
             config,
@@ -287,7 +388,7 @@ impl Qwen3MappedCheckpoint {
             .unwrap_or_else(|| "unknown".into());
 
         ModelInspection {
-            symlink_path: QWEN3_CODER_30B_A3B_MODEL_LINK.to_string(),
+            symlink_path: format!("models/{}", self.model_name),
             resolved_snapshot,
             config: self.config.clone(),
             shard_count: self.shards.len(),
@@ -528,7 +629,7 @@ fn validate_qwen3_contract(cfg: &Qwen3MoeConfig) -> Result<(), ModelError> {
     Ok(())
 }
 
-fn parse_safetensors_header(
+pub(crate) fn parse_safetensors_header(
     shard_path: &Path,
     mmap: &Mmap,
 ) -> Result<(usize, BTreeMap<String, TensorMeta>), ModelError> {
@@ -646,5 +747,37 @@ mod tests {
             validate_qwen3_draft_contract(&bad_vocab),
             Err(ModelError::ContractViolation(_))
         ));
+    }
+
+    #[test]
+    fn rejects_invalid_model_names_and_non_symlinks() {
+        for bad in ["", ".", "..", "a/b", "../models/x", "/tmp/model", "foo\\bar"] {
+            assert!(
+                matches!(validate_model_name(bad), Err(ModelError::InvalidModelName(_))),
+                "expected InvalidModelName for '{bad}'"
+            );
+        }
+        assert!(validate_model_name("qwen4-35b-a3b-4bit").is_ok());
+
+        // Non-symlink regular directory under ./models/<name> must be rejected
+        let tmp = std::env::temp_dir().join(format!("studio_model_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("models/not-a-symlink")).unwrap();
+        let err = resolve_model_symlink(&tmp, "not-a-symlink").unwrap_err();
+        assert!(matches!(err, ModelError::NotASymlink(_)));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detects_qwen3_family_for_default_symlink() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        assert_eq!(
+            detect_model_family(repo_root, DEFAULT_MODEL_NAME).unwrap(),
+            ModelFamily::Qwen3Moe
+        );
     }
 }

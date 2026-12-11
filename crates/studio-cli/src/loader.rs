@@ -12,7 +12,11 @@ use studio_metal::qwen3::{
     Q3QuantTensorAddrs, Q3ShardSlice, Qwen3Metal4Engine, WeightArena, q3_kv_bytes_for_seq_len,
 };
 use studio_metal::{Metal4Error, require_working_set_fit};
-use studio_model::{Qwen3DenseMappedCheckpoint, Qwen3MappedCheckpoint};
+use studio_model::{
+    DEFAULT_MODEL_NAME, QWEN4_MOE_INTERMEDIATE_SIZE, QWEN4_NUM_EXPERTS, QWEN4_NUM_LAYERS,
+    QWEN4_SHARED_EXPERT_INTERMEDIATE_SIZE, Qwen3DenseMappedCheckpoint, Qwen3MappedCheckpoint,
+    Qwen4LayerType, Qwen4MappedCheckpoint, Qwen4MoeConfig, is_qwen4_active_gpu_tensor,
+};
 
 const TENSOR_ALIGN: usize = 256;
 
@@ -38,9 +42,17 @@ pub fn load_qwen3_engine(
     repo_root: &Path,
     max_seq_len: u32,
 ) -> Result<(Qwen3Metal4Engine, LoadTimings)> {
+    load_qwen3_engine_for_model(repo_root, DEFAULT_MODEL_NAME, max_seq_len)
+}
+
+pub fn load_qwen3_engine_for_model(
+    repo_root: &Path,
+    model_name: &str,
+    max_seq_len: u32,
+) -> Result<(Qwen3Metal4Engine, LoadTimings)> {
     let t_total = Instant::now();
-    let ckpt = Qwen3MappedCheckpoint::open_from_repo_root(repo_root)
-        .context("failed to open Qwen3 checkpoint")?;
+    let ckpt = Qwen3MappedCheckpoint::open_model_from_repo_root(repo_root, model_name)
+        .with_context(|| format!("failed to open Qwen3 checkpoint './models/{model_name}'"))?;
     let resolved_snapshot = ckpt.inspection().resolved_snapshot;
     let mmap_ms = ckpt.mmap_load_ms;
 
@@ -684,4 +696,686 @@ pub fn load_optional_qwen3_draft_engine(
     .context("failed to initialize Qwen3DraftEngine")?;
 
     Ok(Some((draft_engine, t0.elapsed().as_secs_f64() * 1000.0)))
+}
+
+// ============================================================================
+// Qwen4-35B-A3B Active-Text WeightArena Planner (excludes 10.73 GiB PLE n-gram
+// tables and any vision tensors; matches `studio_metal::qwen4` #7 FFI layout).
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Qwen4QuantOffsets {
+    pub weight: usize,
+    pub scales: usize,
+    pub biases: usize,
+}
+
+impl Qwen4QuantOffsets {
+    #[allow(dead_code)]
+    pub fn to_gpu_addrs(self, gpu_base: u64) -> Q3QuantTensorAddrs {
+        Q3QuantTensorAddrs {
+            weight: if self.weight == usize::MAX { 0 } else { gpu_base + self.weight as u64 },
+            scales: if self.scales == usize::MAX { 0 } else { gpu_base + self.scales as u64 },
+            biases: if self.biases == usize::MAX { 0 } else { gpu_base + self.biases as u64 },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+#[allow(dead_code)]
+pub struct Qwen4HyperConnOffsets {
+    pub hc_norm: usize,
+    pub mix_down: Qwen4QuantOffsets,
+    pub mix_up: Qwen4QuantOffsets,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+#[allow(dead_code)]
+pub struct Qwen4PleOffsets {
+    /// Contiguous `key_proj[8192,2048] + value_proj[2048,2048] = [10240,2048]` + `sb2`.
+    pub kv_proj: Qwen4QuantOffsets,
+    pub norm_key: usize,
+    pub norm_query: usize,
+    pub norm_conv: usize,
+    pub conv1d_weight: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+#[allow(dead_code)]
+pub struct Qwen4LayerOffsets {
+    pub is_full_attn: u32,
+    pub full_or_linear_idx: u32,
+    pub attn_hc: Qwen4HyperConnOffsets,
+    pub mlp_hc: Qwen4HyperConnOffsets,
+    // Linear attention (DeltaNet)
+    pub lin_in_proj_qkvzab: Qwen4QuantOffsets,
+    pub lin_out_proj: Qwen4QuantOffsets,
+    pub lin_conv1d_weight: usize,
+    pub lin_a_log: usize,
+    pub lin_dt_bias: usize,
+    pub lin_norm_weight: usize,
+    // Full attention + QSA indexer
+    pub full_qkv_idx_proj: Qwen4QuantOffsets,
+    pub full_o_proj: Qwen4QuantOffsets,
+    pub full_q_norm: usize,
+    pub full_k_norm: usize,
+    pub full_idx_q_norm: usize,
+    pub full_idx_k_norm: usize,
+    // MoE + shared expert
+    pub router_gate_bf16: usize,
+    pub shared_expert_gate: Qwen4QuantOffsets,
+    pub moe_gate_up_proj: Qwen4QuantOffsets,
+    pub moe_down_proj: Qwen4QuantOffsets,
+    pub shared_gate_up_proj: Qwen4QuantOffsets,
+    pub shared_down_proj: Qwen4QuantOffsets,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct Qwen4ModelOffsets {
+    pub embed_tokens: Qwen4QuantOffsets,
+    pub final_hc_mixer: Qwen4HyperConnOffsets,
+    pub lm_head: Qwen4QuantOffsets,
+    pub ple_layer_idx: u32,
+    pub ple: Qwen4PleOffsets,
+    pub layers: Vec<Qwen4LayerOffsets>,
+}
+
+#[derive(Debug)]
+#[allow(dead_code)]
+pub struct Qwen4ArenaPlan {
+    pub ops: Vec<Q3PackOp>,
+    pub total_arena_bytes: usize,
+    pub active_tensor_count: usize,
+    pub skipped_non_arena_count: usize,
+    pub offsets: Qwen4ModelOffsets,
+}
+
+/// Plans the 256-byte-aligned unified GPU `WeightArena` (~18.39 GiB) and `Q3PackOp` GPU-pack
+/// descriptors for a validated `Qwen4MappedCheckpoint`, strictly keeping the 16 PLE n-gram tables
+/// (10.73 GiB) and any `model.vision_tower.*` tensors OUTSIDE `WeightArena`.
+#[allow(dead_code)]
+pub fn plan_qwen4_weight_arena(ckpt: &Qwen4MappedCheckpoint) -> Result<Qwen4ArenaPlan> {
+    let mut locs: HashMap<String, TensorSliceLoc> = HashMap::with_capacity(2300);
+    let mut skipped_non_arena = 0usize;
+    for (shard_idx, shard) in ckpt.shards.iter().enumerate() {
+        for (name, meta) in &shard.tensors {
+            if !is_qwen4_active_gpu_tensor(name) {
+                skipped_non_arena += 1;
+                continue;
+            }
+            let len = meta.data_offsets[1] - meta.data_offsets[0];
+            locs.insert(
+                name.clone(),
+                TensorSliceLoc {
+                    shard_idx,
+                    src_start: shard.data_start + meta.data_offsets[0],
+                    len,
+                },
+            );
+        }
+    }
+    plan_qwen4_weight_arena_from_locs(&ckpt.config, &locs, skipped_non_arena)
+}
+
+struct Qwen4ArenaBuilder<'a> {
+    locs: &'a HashMap<String, TensorSliceLoc>,
+    ops: Vec<Q3PackOp>,
+    consumed: HashSet<String>,
+    cursor: usize,
+}
+
+impl<'a> Qwen4ArenaBuilder<'a> {
+    fn new(locs: &'a HashMap<String, TensorSliceLoc>) -> Self {
+        Self {
+            locs,
+            ops: Vec::with_capacity(1600),
+            consumed: HashSet::with_capacity(2400),
+            cursor: 0,
+        }
+    }
+
+    fn loc_of(&self, name: &str) -> Result<TensorSliceLoc> {
+        self.locs
+            .get(name)
+            .copied()
+            .ok_or_else(|| anyhow!("missing required active Qwen4 tensor '{name}'"))
+    }
+
+    fn alloc_slot(&mut self, len: usize) -> usize {
+        let aligned = (self.cursor + (TENSOR_ALIGN - 1)) & !(TENSOR_ALIGN - 1);
+        self.cursor = aligned + len;
+        aligned
+    }
+
+    fn push_copy(&mut self, src: TensorSliceLoc, dst_off: usize) {
+        self.ops.push(Q3PackOp {
+            kind: Q3_PACK_COPY,
+            shard0: src.shard_idx as u32,
+            src_off0: src.src_start as u64,
+            dst_off: dst_off as u64,
+            len_or_count: src.len as u64,
+            ..Default::default()
+        });
+    }
+
+    fn push_sb2(&mut self, s: TensorSliceLoc, b: TensorSliceLoc, dst_off: usize) {
+        self.ops.push(Q3PackOp {
+            kind: Q3_PACK_INTERLEAVE_SB2,
+            shard0: s.shard_idx as u32,
+            shard1: b.shard_idx as u32,
+            src_off0: s.src_start as u64,
+            src_off1: b.src_start as u64,
+            dst_off: dst_off as u64,
+            len_or_count: (s.len / 2) as u64,
+            ..Default::default()
+        });
+    }
+
+    fn pack_raw(&mut self, name: &str) -> Result<usize> {
+        let loc = self.loc_of(name)?;
+        let off = self.alloc_slot(loc.len);
+        self.push_copy(loc, off);
+        self.consumed.insert(name.to_string());
+        Ok(off)
+    }
+
+    fn pack_single_sb2(&mut self, prefix: &str) -> Result<Qwen4QuantOffsets> {
+        let wn = format!("{prefix}.weight");
+        let sn = format!("{prefix}.scales");
+        let bn = format!("{prefix}.biases");
+        let (lw, ls, lb) = (self.loc_of(&wn)?, self.loc_of(&sn)?, self.loc_of(&bn)?);
+        let w_off = self.alloc_slot(lw.len);
+        self.push_copy(lw, w_off);
+        let sb2_off = self.alloc_slot(ls.len + lb.len);
+        self.push_sb2(ls, lb, sb2_off);
+        self.consumed.insert(wn);
+        self.consumed.insert(sn);
+        self.consumed.insert(bn);
+        Ok(Qwen4QuantOffsets {
+            weight: w_off,
+            scales: sb2_off,
+            biases: sb2_off,
+        })
+    }
+
+    fn pack_concat_sb2(&mut self, prefixes: &[String]) -> Result<Qwen4QuantOffsets> {
+        let mut ws = Vec::with_capacity(prefixes.len());
+        let mut sbs = Vec::with_capacity(prefixes.len());
+        let mut total_w = 0usize;
+        let mut total_sb = 0usize;
+        for p in prefixes {
+            let wn = format!("{p}.weight");
+            let sn = format!("{p}.scales");
+            let bn = format!("{p}.biases");
+            let (lw, ls, lb) = (self.loc_of(&wn)?, self.loc_of(&sn)?, self.loc_of(&bn)?);
+            total_w += lw.len;
+            total_sb += ls.len + lb.len;
+            ws.push(lw);
+            sbs.push((ls, lb));
+            self.consumed.insert(wn);
+            self.consumed.insert(sn);
+            self.consumed.insert(bn);
+        }
+        let w_off = self.alloc_slot(total_w);
+        let mut cur_w = w_off;
+        for lw in ws {
+            self.push_copy(lw, cur_w);
+            cur_w += lw.len;
+        }
+        let sb2_off = self.alloc_slot(total_sb);
+        let mut cur_sb = sb2_off;
+        for (ls, lb) in sbs {
+            self.push_sb2(ls, lb, cur_sb);
+            cur_sb += ls.len + lb.len;
+        }
+        Ok(Qwen4QuantOffsets {
+            weight: w_off,
+            scales: sb2_off,
+            biases: sb2_off,
+        })
+    }
+
+    fn pack_interleaved_gate_up(
+        &mut self,
+        gate_prefix: &str,
+        up_prefix: &str,
+        total_rows: usize,
+        w_row_bytes: usize,
+        groups_per_row: usize,
+    ) -> Result<Qwen4QuantOffsets> {
+        let gw = format!("{gate_prefix}.weight");
+        let uw = format!("{up_prefix}.weight");
+        let gs = format!("{gate_prefix}.scales");
+        let gb = format!("{gate_prefix}.biases");
+        let us = format!("{up_prefix}.scales");
+        let ub = format!("{up_prefix}.biases");
+        let (l_gw, l_uw) = (self.loc_of(&gw)?, self.loc_of(&uw)?);
+        let (l_gs, l_gb) = (self.loc_of(&gs)?, self.loc_of(&gb)?);
+        let (l_us, l_ub) = (self.loc_of(&us)?, self.loc_of(&ub)?);
+
+        if l_gw.len != total_rows * w_row_bytes || l_uw.len != total_rows * w_row_bytes {
+            anyhow::bail!(
+                "unexpected gate/up weight byte size for '{gate_prefix}': got {}/{} expected {}",
+                l_gw.len,
+                l_uw.len,
+                total_rows * w_row_bytes
+            );
+        }
+        let sb_row_bytes = groups_per_row * 2;
+        if l_gs.len != total_rows * sb_row_bytes || l_us.len != total_rows * sb_row_bytes {
+            anyhow::bail!(
+                "unexpected gate/up scales byte size for '{gate_prefix}': got {}/{} expected {}",
+                l_gs.len,
+                l_us.len,
+                total_rows * sb_row_bytes
+            );
+        }
+
+        let gu_w_off = self.alloc_slot(l_gw.len + l_uw.len);
+        self.ops.push(Q3PackOp {
+            kind: Q3_PACK_INTERLEAVE_ROWS,
+            shard0: l_gw.shard_idx as u32,
+            shard1: l_uw.shard_idx as u32,
+            param0: total_rows as u32,
+            param1: w_row_bytes as u32,
+            src_off0: l_gw.src_start as u64,
+            src_off1: l_uw.src_start as u64,
+            dst_off: gu_w_off as u64,
+            ..Default::default()
+        });
+
+        let gu_sb2_off = self.alloc_slot(l_gs.len + l_gb.len + l_us.len + l_ub.len);
+        self.ops.push(Q3PackOp {
+            kind: Q3_PACK_INTERLEAVE_ROWS_SB2,
+            shard0: l_gs.shard_idx as u32,
+            shard1: l_gb.shard_idx as u32,
+            shard2: l_us.shard_idx as u32,
+            shard3: l_ub.shard_idx as u32,
+            param0: total_rows as u32,
+            param1: groups_per_row as u32,
+            src_off0: l_gs.src_start as u64,
+            src_off1: l_gb.src_start as u64,
+            src_off2: l_us.src_start as u64,
+            src_off3: l_ub.src_start as u64,
+            dst_off: gu_sb2_off as u64,
+            ..Default::default()
+        });
+
+        for name in [gw, uw, gs, gb, us, ub] {
+            self.consumed.insert(name);
+        }
+        Ok(Qwen4QuantOffsets {
+            weight: gu_w_off,
+            scales: gu_sb2_off,
+            biases: gu_sb2_off,
+        })
+    }
+}
+
+fn plan_qwen4_weight_arena_from_locs(
+    config: &Qwen4MoeConfig,
+    locs: &HashMap<String, TensorSliceLoc>,
+    skipped_non_arena_count: usize,
+) -> Result<Qwen4ArenaPlan> {
+    let mut b = Qwen4ArenaBuilder::new(locs);
+
+    // 1. Global tensors: embed_tokens (separate weight/scales/biases), lm_head (+sb2), final_hc_mixer
+    let embed_tokens = Qwen4QuantOffsets {
+        weight: b.pack_raw("model.embed_tokens.weight")?,
+        scales: b.pack_raw("model.embed_tokens.scales")?,
+        biases: b.pack_raw("model.embed_tokens.biases")?,
+    };
+    let lm_head = b.pack_single_sb2("lm_head")?;
+    let final_hc_mixer = Qwen4HyperConnOffsets {
+        hc_norm: b.pack_raw("model.hyper_connection_mixer.hc_norm.weight")?,
+        mix_down: b.pack_single_sb2("model.hyper_connection_mixer.input_mix_weight_down")?,
+        mix_up: b.pack_single_sb2("model.hyper_connection_mixer.input_mix_weight_up")?,
+    };
+
+    // 2. PLE active projections (16 n-gram tables stay OUTSIDE WeightArena!)
+    let ple_layer_idx = config
+        .text_config
+        .ple_zero_based_layer_indices()
+        .first()
+        .copied()
+        .ok_or_else(|| anyhow!("Qwen4 config has empty ple_layer_ids"))?;
+    let pp = format!("model.layers.{ple_layer_idx}.ple");
+    let ple = Qwen4PleOffsets {
+        kv_proj: b.pack_concat_sb2(&[format!("{pp}.key_proj"), format!("{pp}.value_proj")])?,
+        norm_key: b.pack_raw(&format!("{pp}.norm_key.weight"))?,
+        norm_query: b.pack_raw(&format!("{pp}.norm_query.weight"))?,
+        norm_conv: b.pack_raw(&format!("{pp}.norm_conv.weight"))?,
+        conv1d_weight: b.pack_raw(&format!("{pp}.conv1d.weight"))?,
+    };
+
+    // 3. Per-layer packing (40 layers: 30 linear + 10 full)
+    let mut layers = Vec::with_capacity(QWEN4_NUM_LAYERS);
+    let mut linear_idx = 0u32;
+    let mut full_idx = 0u32;
+    let w_row_bytes_2048 = 256usize * 4usize; // 2048 / 8 * 4 = 1024 B
+    let groups_per_row_2048 = 32usize; // 2048 / 64
+
+    for (l, &layer_type) in config.text_config.layer_types.iter().enumerate() {
+        let p = format!("model.layers.{l}");
+        let attn_hc = Qwen4HyperConnOffsets {
+            hc_norm: b.pack_raw(&format!("{p}.attn_hyper_connection.hc_norm.weight"))?,
+            mix_down: b.pack_single_sb2(&format!("{p}.attn_hyper_connection.input_mix_weight_down"))?,
+            mix_up: b.pack_single_sb2(&format!("{p}.attn_hyper_connection.input_mix_weight_up"))?,
+        };
+        let mlp_hc = Qwen4HyperConnOffsets {
+            hc_norm: b.pack_raw(&format!("{p}.mlp_hyper_connection.hc_norm.weight"))?,
+            mix_down: b.pack_single_sb2(&format!("{p}.mlp_hyper_connection.input_mix_weight_down"))?,
+            mix_up: b.pack_single_sb2(&format!("{p}.mlp_hyper_connection.input_mix_weight_up"))?,
+        };
+
+        let mut layer = Qwen4LayerOffsets {
+            attn_hc,
+            mlp_hc,
+            ..Default::default()
+        };
+
+        match layer_type {
+            Qwen4LayerType::LinearAttention => {
+                layer.is_full_attn = 0;
+                layer.full_or_linear_idx = linear_idx;
+                linear_idx += 1;
+                let lp = format!("{p}.linear_attn");
+                layer.lin_in_proj_qkvzab = b.pack_concat_sb2(&[
+                    format!("{lp}.in_proj_qkv"),
+                    format!("{lp}.in_proj_z"),
+                    format!("{lp}.in_proj_a"),
+                    format!("{lp}.in_proj_b"),
+                ])?;
+                layer.lin_out_proj = b.pack_single_sb2(&format!("{lp}.out_proj"))?;
+                layer.lin_conv1d_weight = b.pack_raw(&format!("{lp}.conv1d.weight"))?;
+                layer.lin_a_log = b.pack_raw(&format!("{lp}.A_log"))?;
+                layer.lin_dt_bias = b.pack_raw(&format!("{lp}.dt_bias"))?;
+                layer.lin_norm_weight = b.pack_raw(&format!("{lp}.norm.weight"))?;
+            }
+            Qwen4LayerType::FullAttention => {
+                layer.is_full_attn = 1;
+                layer.full_or_linear_idx = full_idx;
+                full_idx += 1;
+                let sp = format!("{p}.self_attn");
+                layer.full_qkv_idx_proj = b.pack_concat_sb2(&[
+                    format!("{sp}.q_proj"),
+                    format!("{sp}.k_proj"),
+                    format!("{sp}.v_proj"),
+                    format!("{sp}.indexer.index_qk_proj"),
+                ])?;
+                layer.full_o_proj = b.pack_single_sb2(&format!("{sp}.o_proj"))?;
+                layer.full_q_norm = b.pack_raw(&format!("{sp}.q_norm.weight"))?;
+                layer.full_k_norm = b.pack_raw(&format!("{sp}.k_norm.weight"))?;
+                layer.full_idx_q_norm = b.pack_raw(&format!("{sp}.indexer.q_layernorm.weight"))?;
+                layer.full_idx_k_norm = b.pack_raw(&format!("{sp}.indexer.k_layernorm.weight"))?;
+            }
+        }
+
+        // MoE + shared expert
+        let mp = format!("{p}.mlp");
+        layer.router_gate_bf16 = b.pack_raw(&format!("{mp}.gate.weight"))?;
+        layer.shared_expert_gate = b.pack_single_sb2(&format!("{mp}.shared_expert_gate"))?;
+        layer.moe_gate_up_proj = b.pack_interleaved_gate_up(
+            &format!("{mp}.switch_mlp.gate_proj"),
+            &format!("{mp}.switch_mlp.up_proj"),
+            QWEN4_NUM_EXPERTS * QWEN4_MOE_INTERMEDIATE_SIZE,
+            w_row_bytes_2048,
+            groups_per_row_2048,
+        )?;
+        layer.moe_down_proj = b.pack_single_sb2(&format!("{mp}.switch_mlp.down_proj"))?;
+        layer.shared_gate_up_proj = b.pack_interleaved_gate_up(
+            &format!("{mp}.shared_expert.gate_proj"),
+            &format!("{mp}.shared_expert.up_proj"),
+            QWEN4_SHARED_EXPERT_INTERMEDIATE_SIZE,
+            w_row_bytes_2048,
+            groups_per_row_2048,
+        )?;
+        layer.shared_down_proj = b.pack_single_sb2(&format!("{mp}.shared_expert.down_proj"))?;
+
+        layers.push(layer);
+    }
+
+    // Sanity check: every active text tensor must be accounted for with zero leftovers.
+    let unconsumed: Vec<&String> = locs.keys().filter(|k| !b.consumed.contains(*k)).collect();
+    if !unconsumed.is_empty() {
+        anyhow::bail!(
+            "Qwen4 arena planner left {} active text tensors unpacked (e.g. '{}')",
+            unconsumed.len(),
+            unconsumed[0]
+        );
+    }
+
+    let total_arena_bytes = (b.cursor + (TENSOR_ALIGN - 1)) & !(TENSOR_ALIGN - 1);
+    Ok(Qwen4ArenaPlan {
+        ops: b.ops,
+        total_arena_bytes,
+        active_tensor_count: b.consumed.len(),
+        skipped_non_arena_count,
+        offsets: Qwen4ModelOffsets {
+            embed_tokens,
+            final_hc_mixer,
+            lm_head,
+            ple_layer_idx: ple_layer_idx as u32,
+            ple,
+            layers,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use studio_model::QWEN4_PLE_NGRAM_PRIMES;
+
+    fn add_loc(locs: &mut HashMap<String, TensorSliceLoc>, name: &str, bytes: usize) {
+        locs.insert(
+            name.to_string(),
+            TensorSliceLoc {
+                shard_idx: 0,
+                src_start: 0,
+                len: bytes,
+            },
+        );
+    }
+
+    fn add_q4_2d(locs: &mut HashMap<String, TensorSliceLoc>, prefix: &str, rows: usize, cols: usize) {
+        add_loc(locs, &format!("{prefix}.weight"), rows * (cols / 8) * 4);
+        add_loc(locs, &format!("{prefix}.scales"), rows * (cols / 64) * 2);
+        add_loc(locs, &format!("{prefix}.biases"), rows * (cols / 64) * 2);
+    }
+
+    fn add_q4_3d(
+        locs: &mut HashMap<String, TensorSliceLoc>,
+        prefix: &str,
+        experts: usize,
+        rows: usize,
+        cols: usize,
+    ) {
+        add_loc(locs, &format!("{prefix}.weight"), experts * rows * (cols / 8) * 4);
+        add_loc(locs, &format!("{prefix}.scales"), experts * rows * (cols / 64) * 2);
+        add_loc(locs, &format!("{prefix}.biases"), experts * rows * (cols / 64) * 2);
+    }
+
+    #[test]
+    fn qwen4_arena_plan_excludes_ple_ngrams_and_vision_and_packs_18_39_gib() {
+        let cfg_raw = r#"{
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "eos_token_id": [248046, 248044],
+            "language_model_only": false,
+            "model_type": "qwen4_moe",
+            "quantization": { "group_size": 64, "bits": 4, "mode": "affine" },
+            "text_config": {
+                "eos_token_id": 248044,
+                "hc_count": 4,
+                "hc_lowrank": 256,
+                "head_dim": 256,
+                "heads_per_ngram": 8,
+                "hidden_size": 2048,
+                "indexer_budget": 2048,
+                "indexer_compress_ratio": 4,
+                "indexer_head_dim": 128,
+                "indexer_kv_heads": 1,
+                "indexer_n_heads": 4,
+                "layer_types": [
+                    "linear_attention", "linear_attention", "linear_attention", "full_attention",
+                    "linear_attention", "linear_attention", "linear_attention", "full_attention",
+                    "linear_attention", "linear_attention", "linear_attention", "full_attention",
+                    "linear_attention", "linear_attention", "linear_attention", "full_attention",
+                    "linear_attention", "linear_attention", "linear_attention", "full_attention",
+                    "linear_attention", "linear_attention", "linear_attention", "full_attention",
+                    "linear_attention", "linear_attention", "linear_attention", "full_attention",
+                    "linear_attention", "linear_attention", "linear_attention", "full_attention",
+                    "linear_attention", "linear_attention", "linear_attention", "full_attention",
+                    "linear_attention", "linear_attention", "linear_attention", "full_attention"
+                ],
+                "linear_conv_kernel_dim": 4,
+                "linear_key_head_dim": 128,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 32,
+                "linear_value_head_dim": 128,
+                "mamba_ssm_dtype": "float32",
+                "max_position_embeddings": 1048576,
+                "model_type": "qwen4_moe_text",
+                "moe_intermediate_size": 512,
+                "ngram_size": 3,
+                "ngram_vocab_size_base": 10000000,
+                "num_attention_heads": 16,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+                "num_hidden_layers": 40,
+                "num_key_value_heads": 2,
+                "output_gate_type": "sigmoid",
+                "partial_rotary_factor": 0.25,
+                "ple_conv_kernel_size": 4,
+                "ple_embed_dim": 2048,
+                "ple_layer_ids": [2],
+                "rms_norm_eps": 1e-06,
+                "rope_parameters": {
+                    "mrope_interleaved": true,
+                    "mrope_section": [11, 11, 10],
+                    "partial_rotary_factor": 0.25,
+                    "rope_theta": 10000000,
+                    "rope_type": "default"
+                },
+                "shared_expert_intermediate_size": 512,
+                "tie_word_embeddings": false,
+                "vocab_size": 248320
+            }
+        }"#;
+        let cfg = Qwen4MoeConfig::from_json_str(cfg_raw, Path::new("config.json")).unwrap();
+
+        let mut all_locs: HashMap<String, TensorSliceLoc> = HashMap::new();
+        add_q4_2d(&mut all_locs, "model.embed_tokens", 248_320, 2048);
+        add_q4_2d(&mut all_locs, "lm_head", 248_320, 2048);
+        add_loc(&mut all_locs, "model.hyper_connection_mixer.hc_norm.weight", 8192 * 2);
+        add_q4_2d(&mut all_locs, "model.hyper_connection_mixer.input_mix_weight_down", 256, 8192);
+        add_q4_2d(&mut all_locs, "model.hyper_connection_mixer.input_mix_weight_up", 8192, 256);
+
+        for l in 0..40 {
+            let p = format!("model.layers.{l}");
+            for hc in ["attn_hyper_connection", "mlp_hyper_connection"] {
+                let hp = format!("{p}.{hc}");
+                add_loc(&mut all_locs, &format!("{hp}.hc_norm.weight"), 8192 * 2);
+                add_q4_2d(&mut all_locs, &format!("{hp}.input_mix_weight_down"), 260, 8192);
+                add_q4_2d(&mut all_locs, &format!("{hp}.input_mix_weight_up"), 8192, 256);
+            }
+            if (l + 1) % 4 == 0 {
+                let sp = format!("{p}.self_attn");
+                add_q4_2d(&mut all_locs, &format!("{sp}.q_proj"), 8192, 2048);
+                add_q4_2d(&mut all_locs, &format!("{sp}.k_proj"), 512, 2048);
+                add_q4_2d(&mut all_locs, &format!("{sp}.v_proj"), 512, 2048);
+                add_q4_2d(&mut all_locs, &format!("{sp}.o_proj"), 2048, 4096);
+                add_loc(&mut all_locs, &format!("{sp}.q_norm.weight"), 256 * 2);
+                add_loc(&mut all_locs, &format!("{sp}.k_norm.weight"), 256 * 2);
+                add_q4_2d(&mut all_locs, &format!("{sp}.indexer.index_qk_proj"), 640, 2048);
+                add_loc(&mut all_locs, &format!("{sp}.indexer.q_layernorm.weight"), 128 * 2);
+                add_loc(&mut all_locs, &format!("{sp}.indexer.k_layernorm.weight"), 128 * 2);
+            } else {
+                let lp = format!("{p}.linear_attn");
+                add_loc(&mut all_locs, &format!("{lp}.A_log"), 32 * 2);
+                add_loc(&mut all_locs, &format!("{lp}.dt_bias"), 32 * 2);
+                add_loc(&mut all_locs, &format!("{lp}.conv1d.weight"), 8192 * 4 * 2);
+                add_loc(&mut all_locs, &format!("{lp}.norm.weight"), 128 * 2);
+                add_q4_2d(&mut all_locs, &format!("{lp}.in_proj_qkv"), 8192, 2048);
+                add_q4_2d(&mut all_locs, &format!("{lp}.in_proj_z"), 4096, 2048);
+                add_q4_2d(&mut all_locs, &format!("{lp}.in_proj_a"), 32, 2048);
+                add_q4_2d(&mut all_locs, &format!("{lp}.in_proj_b"), 32, 2048);
+                add_q4_2d(&mut all_locs, &format!("{lp}.out_proj"), 2048, 4096);
+            }
+            let mp = format!("{p}.mlp");
+            add_loc(&mut all_locs, &format!("{mp}.gate.weight"), 256 * 2048 * 2);
+            add_q4_2d(&mut all_locs, &format!("{mp}.shared_expert.gate_proj"), 512, 2048);
+            add_q4_2d(&mut all_locs, &format!("{mp}.shared_expert.up_proj"), 512, 2048);
+            add_q4_2d(&mut all_locs, &format!("{mp}.shared_expert.down_proj"), 2048, 512);
+            add_q4_2d(&mut all_locs, &format!("{mp}.shared_expert_gate"), 1, 2048);
+            add_q4_3d(&mut all_locs, &format!("{mp}.switch_mlp.gate_proj"), 256, 512, 2048);
+            add_q4_3d(&mut all_locs, &format!("{mp}.switch_mlp.up_proj"), 256, 512, 2048);
+            add_q4_3d(&mut all_locs, &format!("{mp}.switch_mlp.down_proj"), 256, 2048, 512);
+
+            if l == 1 {
+                let pp = format!("{p}.ple");
+                add_q4_2d(&mut all_locs, &format!("{pp}.key_proj"), 8192, 2048);
+                add_q4_2d(&mut all_locs, &format!("{pp}.value_proj"), 2048, 2048);
+                add_loc(&mut all_locs, &format!("{pp}.norm_key.weight"), 8192 * 2);
+                add_loc(&mut all_locs, &format!("{pp}.norm_query.weight"), 8192 * 2);
+                add_loc(&mut all_locs, &format!("{pp}.norm_conv.weight"), 8192 * 2);
+                add_loc(&mut all_locs, &format!("{pp}.conv1d.weight"), 8192 * 4 * 2);
+                for (head, &prime) in QWEN4_PLE_NGRAM_PRIMES.iter().enumerate() {
+                    add_q4_2d(
+                        &mut all_locs,
+                        &format!("{pp}.ple_embedding.ngram_embedding.{head}"),
+                        prime,
+                        128,
+                    );
+                }
+            }
+        }
+        add_loc(&mut all_locs, "model.vision_tower.patch_embed.proj.weight", 1_000_000);
+
+        let mut active_locs = HashMap::new();
+        let mut skipped = 0usize;
+        for (k, v) in all_locs {
+            if is_qwen4_active_gpu_tensor(&k) {
+                active_locs.insert(k, v);
+            } else {
+                skipped += 1;
+            }
+        }
+        assert_eq!(skipped, 49); // 48 PLE n-gram tensors + 1 vision tensor
+
+        let plan = plan_qwen4_weight_arena_from_locs(&cfg, &active_locs, skipped)
+            .expect("Qwen4 arena planning should succeed");
+        assert_eq!(plan.active_tensor_count, 2223);
+        assert_eq!(plan.offsets.ple_layer_idx, 1);
+        assert_eq!(plan.offsets.layers.len(), 40);
+        // Raw active bytes = 19,741,269,248 (~18.3855 GiB); 256B alignment adds < 1 MiB.
+        assert!(plan.total_arena_bytes >= 19_741_269_248);
+        assert!(plan.total_arena_bytes < 19_741_269_248 + 1024 * 1024);
+
+        // Verify zero destination overlap across all Q3PackOps in WeightArena.
+        let mut spans: Vec<(u64, u64)> = plan
+            .ops
+            .iter()
+            .map(|op| {
+                let len = match op.kind {
+                    Q3_PACK_COPY => op.len_or_count,
+                    Q3_PACK_INTERLEAVE_SB2 => op.len_or_count * 4, // 2 bf16 per group = 4 B
+                    Q3_PACK_INTERLEAVE_ROWS => (op.param0 as u64) * (op.param1 as u64) * 2,
+                    Q3_PACK_INTERLEAVE_ROWS_SB2 => (op.param0 as u64) * (op.param1 as u64) * 8,
+                    _ => unreachable!(),
+                };
+                (op.dst_off, op.dst_off + len)
+            })
+            .collect();
+        spans.sort_by_key(|&(s, _)| s);
+        for w in spans.windows(2) {
+            assert!(
+                w[0].1 <= w[1].0,
+                "overlapping arena pack ops: {:?} vs {:?}",
+                w[0],
+                w[1]
+            );
+        }
+    }
 }

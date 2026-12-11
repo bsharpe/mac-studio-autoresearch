@@ -17,7 +17,11 @@ use studio_metal::qwen3::{
 use studio_metal::{
     BandwidthProbe, Dequant4Probe, DeviceInfo, Metal4Runtime, VecAddProbe, require_metal4_apple9,
 };
-use studio_model::{MAX_CONTEXT_SUPPORTED, MIN_CONTEXT_FLOOR, Qwen3MappedCheckpoint};
+use studio_model::{
+    DEFAULT_MODEL_NAME, MAX_CONTEXT_SUPPORTED, MIN_CONTEXT_FLOOR, ModelFamily,
+    QWEN4_INDEXER_CACHE_BYTES_PER_TOKEN_BF16, QWEN4_KV_BYTES_PER_TOKEN_FP16,
+    Qwen3MappedCheckpoint, Qwen4MappedCheckpoint, detect_model_family, validate_model_name,
+};
 use studio_serve::chat_template::{ChatMessage, MessageContent, render_qwen3_chat_template};
 use studio_serve::sampler::{SamplingParams, TokenSampler};
 use studio_serve::scheduler::spawn_scheduler_with_draft;
@@ -32,58 +36,147 @@ struct FullProbeReport {
     bandwidth_256mib: BandwidthProbe,
 }
 
-fn main() -> Result<()> {
-    let args: Vec<String> = env::args().skip(1).collect();
-
+fn validate_cli_flags(args: &[String]) -> Result<()> {
     // Enforce zero-config symlink contract: explicitly reject --model-dir overrides.
     if args
         .iter()
         .any(|a| a == "--model-dir" || a.starts_with("--model-dir="))
     {
         bail!(
-            "--model-dir is forbidden by the zero-config symlink contract; use ./models/qwen3-coder-30b-a3b-4bit"
+            "--model-dir is forbidden by the zero-config symlink contract; pass --model <name> to select a symlink under ./models/<name> (default: ./models/{DEFAULT_MODEL_NAME})"
         );
     }
+    Ok(())
+}
+
+fn parse_model_name_flag(args: &[String]) -> Result<String> {
+    for i in 0..args.len() {
+        if args[i] == "--model" {
+            let val = args.get(i + 1).ok_or_else(|| {
+                anyhow::anyhow!("--model requires a symlink name under ./models/<name>")
+            })?;
+            if val.starts_with("--") {
+                bail!("--model requires a symlink name under ./models/<name> (got '{val}')");
+            }
+            validate_model_name(val)?;
+            return Ok(val.clone());
+        }
+        if let Some(rest) = args[i].strip_prefix("--model=") {
+            validate_model_name(rest)?;
+            return Ok(rest.to_string());
+        }
+    }
+    Ok(DEFAULT_MODEL_NAME.to_string())
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    validate_cli_flags(&args)?;
 
     let json_mode = args.iter().any(|a| a == "--json");
     let cmd = args.first().map(String::as_str).unwrap_or("probe");
 
     match cmd {
         "probe" => cmd_probe(json_mode),
-        "inspect-model" => cmd_inspect_model(json_mode),
+        "inspect-model" => {
+            let model_name = parse_model_name_flag(&args)?;
+            cmd_inspect_model(json_mode, &model_name)
+        }
         "parity" => {
-            if args.iter().any(|a| a == "--batch") {
-                parity::run_batch_parity_check(Path::new(&env::current_dir()?))
-            } else {
-                cmd_parity(json_mode)
+            let model_name = parse_model_name_flag(&args)?;
+            let cwd = env::current_dir()?;
+            match detect_model_family(Path::new(&cwd), &model_name)? {
+                ModelFamily::Qwen3Moe => {
+                    if args.iter().any(|a| a == "--batch") {
+                        parity::run_batch_parity_check(Path::new(&cwd))
+                    } else {
+                        cmd_parity(json_mode)
+                    }
+                }
+                ModelFamily::Qwen4Moe => {
+                    let _ckpt = Qwen4MappedCheckpoint::open_from_repo_root(Path::new(&cwd), &model_name)?;
+                    bail!(
+                        "Qwen4 parity for './models/{model_name}' requires studio-metal::qwen4 runtime integration and evals/golden_qwen4_35b_a3b_4bit.json (schema validation passed)"
+                    );
+                }
             }
         }
         "profile" => {
-            if args.iter().any(|a| a == "--batch") {
-                cmd_profile_batch()
-            } else {
-                cmd_profile(json_mode)
+            let model_name = parse_model_name_flag(&args)?;
+            let cwd = env::current_dir()?;
+            match detect_model_family(Path::new(&cwd), &model_name)? {
+                ModelFamily::Qwen3Moe => {
+                    if args.iter().any(|a| a == "--batch") {
+                        cmd_profile_batch(&model_name)
+                    } else {
+                        cmd_profile(json_mode, &model_name)
+                    }
+                }
+                ModelFamily::Qwen4Moe => {
+                    let _ckpt = Qwen4MappedCheckpoint::open_from_repo_root(Path::new(&cwd), &model_name)?;
+                    bail!(
+                        "Qwen4 profiling for './models/{model_name}' requires studio-metal::qwen4 runtime integration (schema validation passed)"
+                    );
+                }
             }
         }
         "bench" => {
+            let model_name = parse_model_name_flag(&args)?;
+            let cwd = env::current_dir()?;
+            let family = detect_model_family(Path::new(&cwd), &model_name)?;
             let decode_tokens = parse_usize_flag(&args, "--tokens").unwrap_or(256);
-            let max_seq_len = resolve_max_seq_len(parse_usize_flag(&args, "--max-seq-len"))?;
-            cmd_bench(json_mode, decode_tokens, max_seq_len)
+            let max_seq_len =
+                resolve_max_seq_len_for_family(parse_usize_flag(&args, "--max-seq-len"), family)?;
+            match family {
+                ModelFamily::Qwen3Moe => cmd_bench(json_mode, decode_tokens, max_seq_len),
+                ModelFamily::Qwen4Moe => {
+                    let _ckpt = Qwen4MappedCheckpoint::open_from_repo_root(Path::new(&cwd), &model_name)?;
+                    bail!(
+                        "Qwen4 benchmark for './models/{model_name}' (max_seq_len={max_seq_len}, tokens={decode_tokens}) requires studio-metal::qwen4 runtime integration (schema validation passed)"
+                    );
+                }
+            }
         }
         "generate" => {
+            let model_name = parse_model_name_flag(&args)?;
+            let cwd = env::current_dir()?;
+            let family = detect_model_family(Path::new(&cwd), &model_name)?;
             let prompt = parse_string_flag(&args, "--prompt")
                 .unwrap_or_else(|| "Write a concise Rust function to merge overlapping intervals.".into());
             let system = parse_string_flag(&args, "--system");
             let max_tokens = parse_usize_flag(&args, "--max-tokens").unwrap_or(256);
             let temperature = parse_f32_flag(&args, "--temperature").unwrap_or(0.0);
-            let max_seq_len = resolve_max_seq_len(parse_usize_flag(&args, "--max-seq-len"))?;
-            cmd_generate(&prompt, system.as_deref(), max_tokens, temperature, max_seq_len)
+            let max_seq_len =
+                resolve_max_seq_len_for_family(parse_usize_flag(&args, "--max-seq-len"), family)?;
+            match family {
+                ModelFamily::Qwen3Moe => {
+                    cmd_generate(&model_name, &prompt, system.as_deref(), max_tokens, temperature, max_seq_len)
+                }
+                ModelFamily::Qwen4Moe => {
+                    let _ckpt = Qwen4MappedCheckpoint::open_from_repo_root(Path::new(&cwd), &model_name)?;
+                    bail!(
+                        "Qwen4 generate for './models/{model_name}' (max_seq_len={max_seq_len}) requires studio-metal::qwen4 and studio-serve multi-model integration (schema validation passed)"
+                    );
+                }
+            }
         }
         "serve" => {
+            let model_name = parse_model_name_flag(&args)?;
+            let cwd = env::current_dir()?;
+            let family = detect_model_family(Path::new(&cwd), &model_name)?;
             let host = parse_string_flag(&args, "--host").unwrap_or_else(|| "127.0.0.1".into());
             let port = parse_usize_flag(&args, "--port").unwrap_or(8080) as u16;
-            let max_seq_len = resolve_max_seq_len(parse_usize_flag(&args, "--max-seq-len"))?;
-            cmd_serve(&host, port, max_seq_len)
+            let max_seq_len =
+                resolve_max_seq_len_for_family(parse_usize_flag(&args, "--max-seq-len"), family)?;
+            match family {
+                ModelFamily::Qwen3Moe => cmd_serve(&model_name, &host, port, max_seq_len),
+                ModelFamily::Qwen4Moe => {
+                    let _ckpt = Qwen4MappedCheckpoint::open_from_repo_root(Path::new(&cwd), &model_name)?;
+                    bail!(
+                        "Qwen4 serve for './models/{model_name}' (max_seq_len={max_seq_len}) requires studio-metal::qwen4 and studio-serve hybrid prefix-cache integration (schema validation passed)"
+                    );
+                }
+            }
         }
         "recommend" => {
             let ram_gb_override = parse_f64_flag(&args, "--ram-gb");
@@ -109,7 +202,7 @@ fn main() -> Result<()> {
             })
         }
         other => bail!(
-            "unknown subcommand '{other}'. Usage: studio [probe|inspect-model|parity|profile|bench|generate|serve|recommend] [--json]"
+            "unknown subcommand '{other}'. Usage: studio [probe|inspect-model|parity|profile|bench|generate|serve|recommend] [--model <name>] [--json]"
         ),
     }
 }
@@ -163,13 +256,16 @@ fn parse_optional_string_flag(args: &[String], flag: &str) -> Option<String> {
 
 const MIN_RUNNABLE_CONTEXT: usize = 4_096;
 const QWEN3_30B_4BIT_EST_WEIGHTS_BYTES: u64 = 16 * 1024 * 1024 * 1024 + 64 * 1024 * 1024;
+/// Wired GPU WeightArena for Qwen4-35B-A3B active text weights (~18.39 GiB; 10.73 GiB PLE n-grams stay mmap-only).
+const QWEN4_35B_4BIT_EST_ACTIVE_WEIGHTS_BYTES: u64 = 18 * 1024 * 1024 * 1024 + 448 * 1024 * 1024;
+const QWEN4_SCRATCH_AND_STATE_OVERHEAD_BYTES: u64 = 512 * 1024 * 1024;
 const AUTO_CTX_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Resolves `--max-seq-len`: defaults to 131,072 (128k) whenever it fits inside the host GPU's
 /// `recommendedMaxWorkingSetSize`, and otherwise auto-sizes down (4096-aligned, strict 16-bit BF16 KV)
 /// for smaller-memory Apple9+ Macs (e.g. 32–36 GiB laptops). Explicit overrides allow 4,096..=262,144
 /// and are validated against actual working-set memory before allocation.
-fn resolve_max_seq_len(explicit: Option<usize>) -> Result<u32> {
+fn resolve_max_seq_len_for_family(explicit: Option<usize>, family: ModelFamily) -> Result<u32> {
     if let Some(n) = explicit {
         if n < MIN_RUNNABLE_CONTEXT || n > MAX_CONTEXT_SUPPORTED {
             bail!(
@@ -183,22 +279,35 @@ fn resolve_max_seq_len(explicit: Option<usize>) -> Result<u32> {
     }
 
     let device = require_metal4_apple9()?;
-    let needed_128k = QWEN3_30B_4BIT_EST_WEIGHTS_BYTES
-        + q3_kv_bytes_for_seq_len(MIN_CONTEXT_FLOOR as u32)
-        + Q3_SCRATCH_OVERHEAD_BYTES;
+    let (est_weights, kv_per_tok, scratch_overhead) = match family {
+        ModelFamily::Qwen3Moe => (
+            QWEN3_30B_4BIT_EST_WEIGHTS_BYTES,
+            Q3_KV_BYTES_PER_TOKEN,
+            Q3_SCRATCH_OVERHEAD_BYTES,
+        ),
+        ModelFamily::Qwen4Moe => (
+            QWEN4_35B_4BIT_EST_ACTIVE_WEIGHTS_BYTES,
+            (QWEN4_KV_BYTES_PER_TOKEN_FP16 + QWEN4_INDEXER_CACHE_BYTES_PER_TOKEN_BF16) as u64,
+            QWEN4_SCRATCH_AND_STATE_OVERHEAD_BYTES,
+        ),
+    };
+    let kv_128k = match family {
+        ModelFamily::Qwen3Moe => q3_kv_bytes_for_seq_len(MIN_CONTEXT_FLOOR as u32),
+        ModelFamily::Qwen4Moe => kv_per_tok * (MIN_CONTEXT_FLOOR as u64),
+    };
+    let needed_128k = est_weights + kv_128k + scratch_overhead;
     if device.recommended_max_working_set_bytes >= needed_128k {
         return Ok(MIN_CONTEXT_FLOOR as u32);
     }
 
-    let fixed_bytes =
-        QWEN3_30B_4BIT_EST_WEIGHTS_BYTES + Q3_SCRATCH_OVERHEAD_BYTES + AUTO_CTX_HEADROOM_BYTES;
+    let fixed_bytes = est_weights + scratch_overhead + AUTO_CTX_HEADROOM_BYTES;
     if device.recommended_max_working_set_bytes <= fixed_bytes {
-        // Let load_qwen3_engine report the exact InsufficientWorkingSet breakdown.
+        // Let the engine loader report the exact InsufficientWorkingSet breakdown.
         return Ok(MIN_RUNNABLE_CONTEXT as u32);
     }
 
     let avail_kv_bytes = device.recommended_max_working_set_bytes - fixed_bytes;
-    let raw_toks = (avail_kv_bytes / Q3_KV_BYTES_PER_TOKEN) as usize;
+    let raw_toks = (avail_kv_bytes / kv_per_tok) as usize;
     let aligned_toks = ((raw_toks / 4_096) * 4_096).clamp(MIN_RUNNABLE_CONTEXT, MIN_CONTEXT_FLOOR);
     eprintln!(
         "[studio] GPU working set on {} ({}) is {:.2} GiB (< {:.2} GiB needed for 128k BF16 KV); auto-sizing default --max-seq-len to {} (strict 16-bit bfloat16 KV)",
@@ -277,39 +386,87 @@ fn cmd_probe(json_mode: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_inspect_model(json_mode: bool) -> Result<()> {
+fn cmd_inspect_model(json_mode: bool, model_name: &str) -> Result<()> {
     let cwd = env::current_dir()?;
-    let ckpt = Qwen3MappedCheckpoint::open_from_repo_root(Path::new(&cwd))?;
-    let info = ckpt.inspection();
+    match detect_model_family(Path::new(&cwd), model_name)? {
+        ModelFamily::Qwen3Moe => {
+            let ckpt =
+                Qwen3MappedCheckpoint::open_model_from_repo_root(Path::new(&cwd), model_name)?;
+            let info = ckpt.inspection();
 
-    if json_mode {
-        println!("{}", serde_json::to_string_pretty(&info)?);
-    } else {
-        println!(
-            "Model: {} -> snapshot {}",
-            info.symlink_path, info.resolved_snapshot
-        );
-        println!(
-            "  Shards: {} | Tensors: {} | Zero-copy mmap+parse: {:.2} ms",
-            info.shard_count, info.tensor_count, info.mmap_load_ms
-        );
-        println!(
-            "  Weights: {:.2} GiB | KV/tok (strict 16-bit): {} KiB",
-            info.memory_budget.weight_gib,
-            info.memory_budget.kv_bytes_per_token_fp16 / 1024
-        );
-        println!(
-            "  128k floor total: {:.2} GiB (KV {:.2} GiB) | 256k max total: {:.2} GiB (KV {:.2} GiB)",
-            info.memory_budget.total_128k_gib,
-            info.memory_budget.kv_128k_gib,
-            info.memory_budget.total_256k_gib,
-            info.memory_budget.kv_256k_gib
-        );
-        println!(
-            "  Active weights/tok (C=1): {:.3} GB -> 546 GB/s roofline: {:.1} tok/s",
-            info.memory_budget.active_decode_weight_gb_per_token,
-            info.memory_budget.roofline_short_decode_tps
-        );
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            } else {
+                println!(
+                    "Model: {} -> snapshot {}",
+                    info.symlink_path, info.resolved_snapshot
+                );
+                println!(
+                    "  Shards: {} | Tensors: {} | Zero-copy mmap+parse: {:.2} ms",
+                    info.shard_count, info.tensor_count, info.mmap_load_ms
+                );
+                println!(
+                    "  Weights: {:.2} GiB | KV/tok (strict 16-bit): {} KiB",
+                    info.memory_budget.weight_gib,
+                    info.memory_budget.kv_bytes_per_token_fp16 / 1024
+                );
+                println!(
+                    "  128k floor total: {:.2} GiB (KV {:.2} GiB) | 256k max total: {:.2} GiB (KV {:.2} GiB)",
+                    info.memory_budget.total_128k_gib,
+                    info.memory_budget.kv_128k_gib,
+                    info.memory_budget.total_256k_gib,
+                    info.memory_budget.kv_256k_gib
+                );
+                println!(
+                    "  Active weights/tok (C=1): {:.3} GB -> 546 GB/s roofline: {:.1} tok/s",
+                    info.memory_budget.active_decode_weight_gb_per_token,
+                    info.memory_budget.roofline_short_decode_tps
+                );
+            }
+        }
+        ModelFamily::Qwen4Moe => {
+            let ckpt = Qwen4MappedCheckpoint::open_from_repo_root(Path::new(&cwd), model_name)?;
+            let info = ckpt.inspection();
+
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            } else {
+                println!(
+                    "Model: {} -> snapshot {} (Qwen4-MoE hybrid DeltaNet + QSA)",
+                    info.symlink_path, info.resolved_snapshot
+                );
+                println!(
+                    "  Shards: {} | Tensors: {} total ({} active text, {} PLE n-gram mmap, {} vision ignored) | mmap+validate: {:.2} ms",
+                    info.shard_count,
+                    info.total_tensor_count,
+                    info.active_text_tensor_count,
+                    info.ple_ngram_tensor_count,
+                    info.ignored_vision_tensor_count,
+                    info.mmap_load_ms
+                );
+                println!(
+                    "  Active GPU WeightArena: {:.2} GiB | PLE n-gram mmap (outside arena): {:.2} GiB | KV/tok (strict 16-bit): {} KiB",
+                    info.memory_budget.active_weight_gib,
+                    info.memory_budget.ple_ngram_gib,
+                    info.memory_budget.kv_bytes_per_token_fp16 / 1024
+                );
+                println!(
+                    "  128k floor wired GPU: {:.2} GiB (KV {:.2} GiB, BF16 indexer {:.2} GiB, recurrent {:.1} MiB) | 256k max: {:.2} GiB",
+                    info.memory_budget.total_128k_gpu_gib,
+                    info.memory_budget.kv_128k_gib,
+                    info.memory_budget.indexer_cache_128k_gib,
+                    info.memory_budget.recurrent_state_mib_per_seq,
+                    info.memory_budget.total_256k_gpu_gib
+                );
+                println!(
+                    "  Decode traffic/tok (C=1): {:.3} GB ({:.3} GB weights + {:.1} MiB SSM R/W) -> 546 GB/s roofline: {:.1} tok/s",
+                    info.memory_budget.total_decode_traffic_gb_per_token,
+                    info.memory_budget.active_decode_weight_bytes_per_token as f64 / 1e9,
+                    info.memory_budget.recurrent_state_rw_bytes_per_token as f64 / (1024.0 * 1024.0),
+                    info.memory_budget.roofline_short_decode_tps
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -367,9 +524,9 @@ fn cmd_parity(json_mode: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_profile_batch() -> Result<()> {
+fn cmd_profile_batch(model_name: &str) -> Result<()> {
     let cwd = env::current_dir()?;
-    let (mut engine, _) = loader::load_qwen3_engine(Path::new(&cwd), 36_864)?;
+    let (mut engine, _) = loader::load_qwen3_engine_for_model(Path::new(&cwd), model_name, 36_864)?;
     let pt: Vec<u32> = (0..(36_864 / 16) as u32).collect();
     let toks128: Vec<u32> = (100..228).collect();
     let toks512: Vec<u32> = (100..612).collect();
@@ -453,9 +610,9 @@ fn cmd_profile_batch() -> Result<()> {
     Ok(())
 }
 
-fn cmd_profile(json_mode: bool) -> Result<()> {
+fn cmd_profile(json_mode: bool, model_name: &str) -> Result<()> {
     let cwd = env::current_dir()?;
-    let (mut engine, _) = loader::load_qwen3_engine(Path::new(&cwd), 2048)?;
+    let (mut engine, _) = loader::load_qwen3_engine_for_model(Path::new(&cwd), model_name, 2048)?;
     // Warmup 8 steps so GPU clocks are boosted
     for i in 0..8u32 {
         let _ = engine.forward_token(100 + i, i, true, false)?;
@@ -559,6 +716,7 @@ fn cmd_bench(json_mode: bool, decode_tokens: usize, max_seq_len: u32) -> Result<
 }
 
 fn cmd_generate(
+    model_name: &str,
     prompt: &str,
     system: Option<&str>,
     max_tokens: usize,
@@ -567,7 +725,8 @@ fn cmd_generate(
 ) -> Result<()> {
     let cwd = env::current_dir()?;
     let tokenizer = Qwen3Tokenizer::from_repo_root(Path::new(&cwd))?;
-    let (mut engine, timings) = loader::load_qwen3_engine(Path::new(&cwd), max_seq_len)?;
+    let (mut engine, timings) =
+        loader::load_qwen3_engine_for_model(Path::new(&cwd), model_name, max_seq_len)?;
 
     let mut messages = Vec::new();
     if let Some(sys) = system {
@@ -734,7 +893,7 @@ fn cmd_generate(
     Ok(())
 }
 
-fn cmd_serve(host: &str, port: u16, max_seq_len: u32) -> Result<()> {
+fn cmd_serve(model_name: &str, host: &str, port: u16, max_seq_len: u32) -> Result<()> {
     if (max_seq_len as usize) < MIN_RUNNABLE_CONTEXT
         || (max_seq_len as usize) > MAX_CONTEXT_SUPPORTED
     {
@@ -751,7 +910,8 @@ fn cmd_serve(host: &str, port: u16, max_seq_len: u32) -> Result<()> {
     let cwd = env::current_dir()?;
     let tok_root = cwd.clone();
     let tok_handle = std::thread::spawn(move || Qwen3Tokenizer::from_repo_root(Path::new(&tok_root)));
-    let (mut engine, timings) = loader::load_qwen3_engine(Path::new(&cwd), max_seq_len)?;
+    let (mut engine, timings) =
+        loader::load_qwen3_engine_for_model(Path::new(&cwd), model_name, max_seq_len)?;
     let tokenizer = Arc::new(
         tok_handle
             .join()
@@ -815,4 +975,40 @@ fn cmd_serve(host: &str, port: u16, max_seq_len: u32) -> Result<()> {
         .enable_all()
         .build()?;
     rt.block_on(serve_http(addr, state))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_model_flag_defaults_to_qwen3_and_rejects_model_dir_and_traversal() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        // Default model preserves Qwen3 unchanged
+        assert_eq!(
+            parse_model_name_flag(&s(&["inspect-model"])).unwrap(),
+            DEFAULT_MODEL_NAME
+        );
+        assert_eq!(
+            parse_model_name_flag(&s(&["inspect-model", "--model", "qwen4-35b-a3b-4bit"])).unwrap(),
+            "qwen4-35b-a3b-4bit"
+        );
+        assert_eq!(
+            parse_model_name_flag(&s(&["serve", "--model=qwen4-35b-a3b-4bit-text"])).unwrap(),
+            "qwen4-35b-a3b-4bit-text"
+        );
+
+        // Missing value or path traversal must fail loudly
+        assert!(parse_model_name_flag(&s(&["inspect-model", "--model"])).is_err());
+        assert!(parse_model_name_flag(&s(&["inspect-model", "--model", "--json"])).is_err());
+        assert!(parse_model_name_flag(&s(&["inspect-model", "--model", "../qwen4"])).is_err());
+        assert!(parse_model_name_flag(&s(&["inspect-model", "--model=/tmp/qwen4"])).is_err());
+        assert!(parse_model_name_flag(&s(&["inspect-model", "--model", "models/qwen4"])).is_err());
+
+        // --model-dir remains strictly forbidden
+        assert!(validate_cli_flags(&s(&["serve", "--model-dir", "/tmp/x"])).is_err());
+        assert!(validate_cli_flags(&s(&["bench", "--model-dir=/tmp/x"])).is_err());
+        assert!(validate_cli_flags(&s(&["serve", "--model", "qwen4-35b-a3b-4bit"])).is_ok());
+    }
 }
