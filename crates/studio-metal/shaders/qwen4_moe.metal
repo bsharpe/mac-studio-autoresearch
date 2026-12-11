@@ -2761,6 +2761,196 @@ struct Q4BatchGemmParams {
     uint hc_scatter; // 0 = overwrite y[b, row], 1 = scatter H[b, s, row] += inject_w[b, s] * val
 };
 
+// F4a0. B <= 8 Pure-FP32 Zero-Spill Bandwidth-Saturated Unit-Stride Multi-Token GEMV (in_cols % 1024 == 0!)
+//       Uses explicit scalar registers a0..a7 (ZERO dynamic array indexing -> ZERO register spills!)
+//       Reads every weight uint4 + bfloat2 scale/bias ONCE across all B tokens at near-peak 546 GB/s!
+//       100% pure FP32 arithmetic matching C=1 q4_gemv_q4_k2048 bit-for-bit (0 SRAM, 0 barriers!).
+//       Grid: (ceil(out_rows / 4), 1, 1) for 128 threads, OR (ceil(out_rows / 2), 1, 1) for 64 threads!
+kernel void q4_batch_gemv_q4_b8(
+    device const uint4* weights_u32x4 [[buffer(0)]],
+    device const bfloat2* sb2 [[buffer(1)]],
+    device const float* x [[buffer(2)]],
+    device float* y [[buffer(3)]],              // [B, y_stride] OR [B, 8192] when hc_scatter==1
+    device const float* inject_w [[buffer(4)]], // [B, 4] (used when hc_scatter==1)
+    constant Q4BatchGemmParams& params [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+    uint sgs_per_tg = tg_size >> 5;
+    uint sid = tid >> 5;
+    uint lane = tid & 31u;
+    uint row = tgid * sgs_per_tg + sid;
+    if (row >= params.out_rows) return;
+
+    uint B = params.batch_size;
+    uint in_cols = params.in_cols;
+    uint num_groups = in_cols >> 6;
+    uint u4_per_row = in_cols >> 5;
+    uint num_bursts = u4_per_row >> 5; // in_cols / 1024
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+    device const uint4* w_row = weights_u32x4 + (ulong)row * (ulong)u4_per_row;
+    device const bfloat2* sb_row = sb2 + (ulong)row * (ulong)num_groups;
+
+    #define B8_TOK(bi, acc_v) do { \
+        device const float4* x4 = (device const float4*)(x + (ulong)(bi) * (ulong)in_cols) + x4_off; \
+        float4 xa0 = x4[0], xb0 = x4[1]; \
+        float4 xa1 = x4[2], xb1 = x4[3]; \
+        float4 xa2 = x4[4], xb2 = x4[5]; \
+        float4 xa3 = x4[6], xb3 = x4[7]; \
+        float sx = (((xa0.x + xa0.y) + (xa0.z + xa0.w)) + ((xb0.x + xb0.y) + (xb0.z + xb0.w))) \
+                 + (((xa1.x + xa1.y) + (xa1.z + xa1.w)) + ((xb1.x + xb1.y) + (xb1.z + xb1.w))) \
+                 + (((xa2.x + xa2.y) + (xa2.z + xa2.w)) + ((xb2.x + xb2.y) + (xb2.z + xb2.w))) \
+                 + (((xa3.x + xa3.y) + (xa3.z + xa3.w)) + ((xb3.x + xb3.y) + (xb3.z + xb3.w))); \
+        float qx = q4_word_dot(wv.x, xa0, xb0) + q4_word_dot(wv.y, xa1, xb1) \
+                 + q4_word_dot(wv.z, xa2, xb2) + q4_word_dot(wv.w, xa3, xb3); \
+        (acc_v) = fma(sb.x, qx, fma(sb.y, sx, (acc_v))); \
+    } while (0)
+
+    for (uint burst = 0u; burst < num_bursts; ++burst) {
+        uint u4_idx = burst * 32u + lane;
+        uint grp = u4_idx >> 1;
+        uint4 wv = w_row[u4_idx];
+        float2 sb = float2(sb_row[grp]);
+        uint x4_off = u4_idx << 3;
+
+        B8_TOK(0u, a0);
+        if (B > 1u) B8_TOK(1u, a1);
+        if (B > 2u) B8_TOK(2u, a2);
+        if (B > 3u) B8_TOK(3u, a3);
+        if (B > 4u) B8_TOK(4u, a4);
+        if (B > 5u) B8_TOK(5u, a5);
+        if (B > 6u) B8_TOK(6u, a6);
+        if (B > 7u) B8_TOK(7u, a7);
+    }
+    #undef B8_TOK
+
+    #define B8_STORE(bi, acc_v) do { \
+        float _v = simd_sum((acc_v)); \
+        if (lane == 0u) { \
+            if (params.hc_scatter != 0u) { \
+                device const float* _iw = inject_w + (ulong)(bi) * 4ul; \
+                device float* _hr = y + (ulong)(bi) * 8192ul; \
+                _hr[0u * 2048u + row] += _iw[0] * _v; \
+                _hr[1u * 2048u + row] += _iw[1] * _v; \
+                _hr[2u * 2048u + row] += _iw[2] * _v; \
+                _hr[3u * 2048u + row] += _iw[3] * _v; \
+            } else { \
+                y[(ulong)(bi) * (ulong)params.y_stride + (ulong)row] = _v; \
+            } \
+        } \
+    } while (0)
+
+    B8_STORE(0u, a0);
+    if (B > 1u) B8_STORE(1u, a1);
+    if (B > 2u) B8_STORE(2u, a2);
+    if (B > 3u) B8_STORE(3u, a3);
+    if (B > 4u) B8_STORE(4u, a4);
+    if (B > 5u) B8_STORE(5u, a5);
+    if (B > 6u) B8_STORE(6u, a6);
+    if (B > 7u) B8_STORE(7u, a7);
+    #undef B8_STORE
+}
+
+// F4a1. 3 <= B <= 8 Pure-FP32 High-Occupancy SGMM (BM=8, BN=32, BK=32 -> 5.625 KiB SRAM, ZERO Split-K!)
+//       All 128 threads load Bs[32][32] (1 u32/thread, zero idle lanes!), 4 MMAs per barrier,
+//       direct register epilogue (no Cs SRAM or reduction barrier!).
+//       Grid: (ceil(out_rows / 32), 1, 1), threadsPerThreadgroup = 128.
+kernel void q4_batch_gemm_q4_sgmm_m8_n32_bk32(
+    device const uint* weights_u32 [[buffer(0)]],
+    device const bfloat2* sb2 [[buffer(1)]],
+    device const float* x [[buffer(2)]],
+    device float* y [[buffer(3)]],              // [B, y_stride] OR [B, 8192] when hc_scatter==1
+    device const float* inject_w [[buffer(4)]], // [B, 4] (used when hc_scatter==1)
+    constant Q4BatchGemmParams& params [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    uint row_base = tgid * 32u;
+    if (row_base >= params.out_rows) return;
+
+    uint sid = tid >> 5;
+    uint lane = tid & 31u;
+    uint sg_n = sid * 8u;
+
+    threadgroup float As[8][36];  // 1.125 KiB
+    threadgroup float Bs[32][36]; // 4.500 KiB -> 5.625 KiB total!
+
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    uint am = tid >> 3;
+    uint a_col = (tid & 7u) << 2;
+    bool a_ok = (tid < 64u) && (am < params.batch_size);
+    device const float* x_row = x + (ulong)(a_ok ? am : 0u) * (ulong)params.in_cols;
+
+    uint wn = tid >> 2;
+    uint wk = tid & 3u;
+    uint bk = wk << 3;
+    uint gr = min(row_base + wn, params.out_rows - 1u);
+    uint u32_per_row = params.in_cols >> 3;
+    uint num_groups = params.in_cols >> 6;
+    device const uint* w_ptr = weights_u32 + (ulong)gr * (ulong)u32_per_row + (ulong)wk;
+    device const bfloat2* sb_ptr = sb2 + (ulong)gr * (ulong)num_groups;
+
+    for (uint k_base = 0u; k_base < params.in_cols; k_base += 32u) {
+        if (tid < 64u) {
+            if (a_ok) {
+                *(threadgroup float4*)(&As[am][a_col]) = *(device const float4*)(x_row + k_base + a_col);
+            } else {
+                *(threadgroup float4*)(&As[am][a_col]) = float4(0.0f);
+            }
+        }
+
+        uint p0 = *w_ptr; w_ptr += 4u;
+        float2 sb0 = float2(sb_ptr[k_base >> 6]);
+        float s = sb0.x, bi = sb0.y;
+        *(threadgroup float4*)(&Bs[wn][bk + 0u]) = fma(float4(float((p0>>0)&15u), float((p0>>4)&15u), float((p0>>8)&15u), float((p0>>12)&15u)), s, bi);
+        *(threadgroup float4*)(&Bs[wn][bk + 4u]) = fma(float4(float((p0>>16)&15u), float((p0>>20)&15u), float((p0>>24)&15u), float((p0>>28)&15u)), s, bi);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint ks = 0u; ks < 32u; ks += 8u) {
+            simdgroup_float8x8 a0, b0;
+            simdgroup_load(a0, &As[0][ks], 36, ulong2(0, 0), false);
+            simdgroup_load(b0, &Bs[sg_n][ks], 36, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc, a0, b0, acc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    uint r_lane = ((lane >> 1) & 3u) | ((lane >> 2) & 4u);
+    uint c_lane = ((lane & 1u) << 1) | ((lane >> 1) & 4u);
+    if (r_lane < params.batch_size) {
+        uint gn = row_base + sg_n + c_lane;
+        float v0 = acc.thread_elements()[0];
+        float v1 = acc.thread_elements()[1];
+        if (params.hc_scatter != 0u) {
+            device const float* iw = inject_w + (ulong)r_lane * 4ul;
+            device float* h_row = y + (ulong)r_lane * 8192ul;
+            if (gn < params.out_rows) {
+                h_row[0u * 2048u + gn] += iw[0] * v0;
+                h_row[1u * 2048u + gn] += iw[1] * v0;
+                h_row[2u * 2048u + gn] += iw[2] * v0;
+                h_row[3u * 2048u + gn] += iw[3] * v0;
+            }
+            if (gn + 1u < params.out_rows) {
+                h_row[0u * 2048u + gn + 1u] += iw[0] * v1;
+                h_row[1u * 2048u + gn + 1u] += iw[1] * v1;
+                h_row[2u * 2048u + gn + 1u] += iw[2] * v1;
+                h_row[3u * 2048u + gn + 1u] += iw[3] * v1;
+            }
+        } else {
+            ulong yb = (ulong)r_lane * (ulong)params.y_stride;
+            if (gn < params.out_rows) y[yb + gn] = v0;
+            if (gn + 1u < params.out_rows) y[yb + gn + 1u] = v1;
+        }
+    }
+}
+
 // F4a. B <= 8 Split-K=4 FP32 SGMM (BM=8, BN=8, BK=16, 6.0 KiB SRAM <= 7.5 KiB!)
 //      Grid: (ceil(out_rows / 8), ceil(B / 8), 1), threadsPerThreadgroup = 128.
 kernel void q4_batch_gemm_q4_sgmm_m8_n8_sk4(

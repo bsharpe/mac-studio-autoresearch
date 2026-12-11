@@ -357,6 +357,8 @@ typedef struct {
 @property (nonatomic, strong) id<MTLComputePipelineState> psoGemvQ4;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoOProjHcC1;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoLinOutGatedHcC1;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoBatchGemvB8;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoBatchGemmM8N32;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchGemmSk4;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchGemmN32;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchGemmN64;
@@ -799,9 +801,9 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
             }
         }
 
-        // Compile all 50 Qwen4 PSOs in parallel using plain newComputePipelineStateWithFunction (Rule #5!)
-        static const NSUInteger kNumPsos = 50;
-        static NSString * const kPsoNames[50] = {
+        // Compile all 52 Qwen4 PSOs in parallel using plain newComputePipelineStateWithFunction (Rule #5!)
+        static const NSUInteger kNumPsos = 52;
+        static NSString * const kPsoNames[52] = {
             @"q4_embed_tile4_q4",
             @"q4_batch_embed_tile4_q4",
             @"q4_hc_norm_down_c1",
@@ -843,6 +845,8 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
             @"q4_gemv_q4_k2048",
             @"q4_oproj_hc_scatter_c1",
             @"q4_lin_outproj_gated_norm_hc_scatter_c1",
+            @"q4_batch_gemv_q4_b8",
+            @"q4_batch_gemm_q4_sgmm_m8_n32_bk32",
             @"q4_batch_gemm_q4_sgmm_m8_n8_sk4",
             @"q4_batch_gemm_q4_sgmm_n32",
             @"q4_batch_gemm_q4_sgmm_n64",
@@ -853,7 +857,7 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
             @"q4_zero_f32_buf",
             @"q4_copy_f32_buf",
         };
-        void *raw_psos[50] = { NULL };
+        void *raw_psos[52] = { NULL };
         void **p_raw = raw_psos;
         __block NSString *first_pso_err = nil;
         dispatch_apply(kNumPsos, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
@@ -1095,6 +1099,8 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
         h.psoGemvQ4 = psos[pi++];
         h.psoOProjHcC1 = psos[pi++];
         h.psoLinOutGatedHcC1 = psos[pi++];
+        h.psoBatchGemvB8 = psos[pi++];
+        h.psoBatchGemmM8N32 = psos[pi++];
         h.psoBatchGemmSk4 = psos[pi++];
         h.psoBatchGemmN32 = psos[pi++];
         h.psoBatchGemmN64 = psos[pi++];
@@ -2042,7 +2048,20 @@ static void encode_q4_batch_gemm(
     [h.argTable setAddress:inject_w_addr atIndex:4];
     [h.argTable setAddress:gp_a atIndex:5];
 
-    if (batch_size <= 8u && (in_cols & 255u) == 0u) {
+    if ((batch_size <= 2u || (batch_size <= 4u && out_rows <= 512u)) && (in_cols & 1023u) == 0u) {
+        // Pure-FP32 zero-spill unit-stride multi-token GEMV (optimal for B<=2 & narrow B<=4 like HC mix_down!)
+        uint32_t sgs = (out_rows >= 1024u) ? 4u : 2u;
+        [enc setComputePipelineState:h.psoBatchGemvB8];
+        [enc setArgumentTable:h.argTable];
+        [enc dispatchThreadgroups:MTLSizeMake((out_rows + sgs - 1u) / sgs, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(sgs * 32u, 1, 1)];
+    } else if (batch_size <= 8u && out_rows >= 8192u && (in_cols & 31u) == 0u) {
+        // Pure-FP32 BM=8 BN=32 BK=32 SGMM (5.625 KiB SRAM, optimal for wide projections >=8192 rows!)
+        [enc setComputePipelineState:h.psoBatchGemmM8N32];
+        [enc setArgumentTable:h.argTable];
+        [enc dispatchThreadgroups:MTLSizeMake((out_rows + 31u) / 32u, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else if (batch_size <= 8u && (in_cols & 255u) == 0u) {
         // Empirical Rule #8: half As/Bs SRAM staging Split-K=4 for B<=8!
         [enc setComputePipelineState:h.psoBatchGemmSk4];
         [enc setArgumentTable:h.argTable];
