@@ -325,6 +325,7 @@ typedef struct {
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchHcUpMix;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchHcUpSgmmM8;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchHcUpSgmmM32;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoBatchHcUpSgmmM64;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoPleGateConvC1;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchPleGatePrep;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchPleConvAdd;
@@ -803,9 +804,9 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
             }
         }
 
-        // Compile all 54 Qwen4 PSOs in parallel using plain newComputePipelineStateWithFunction (Rule #5!)
-        static const NSUInteger kNumPsos = 54;
-        static NSString * const kPsoNames[54] = {
+        // Compile all 55 Qwen4 PSOs in parallel using plain newComputePipelineStateWithFunction (Rule #5!)
+        static const NSUInteger kNumPsos = 55;
+        static NSString * const kPsoNames[55] = {
             @"q4_embed_tile4_q4",
             @"q4_batch_embed_tile4_q4",
             @"q4_hc_norm_down_c1",
@@ -815,6 +816,7 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
             @"q4_batch_hc_up_mix",
             @"q4_batch_hc_up_mix_sgmm_m8",
             @"q4_batch_hc_up_mix_sgmm_m32",
+            @"q4_batch_hc_up_mix_sgmm_m64",
             @"q4_ple_gate_conv_add_c1",
             @"q4_batch_ple_gate_prep",
             @"q4_batch_ple_conv_add",
@@ -861,7 +863,7 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
             @"q4_zero_f32_buf",
             @"q4_copy_f32_buf",
         };
-        void *raw_psos[54] = { NULL };
+        void *raw_psos[55] = { NULL };
         void **p_raw = raw_psos;
         __block NSString *first_pso_err = nil;
         dispatch_apply(kNumPsos, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
@@ -1071,6 +1073,7 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
         h.psoBatchHcUpMix = psos[pi++];
         h.psoBatchHcUpSgmmM8 = psos[pi++];
         h.psoBatchHcUpSgmmM32 = psos[pi++];
+        h.psoBatchHcUpSgmmM64 = psos[pi++];
         h.psoPleGateConvC1 = psos[pi++];
         h.psoBatchPleGatePrep = psos[pi++];
         h.psoBatchPleConvAdd = psos[pi++];
@@ -2148,10 +2151,15 @@ static void encode_q4_batch_hc(
             [enc setComputePipelineState:h.psoBatchHcUpSgmmM8];
             [enc setArgumentTable:h.argTable];
             [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN_DIM / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (batch_size >= 256u) {
+            [enc setComputePipelineState:h.psoBatchHcUpSgmmM64];
+            [enc setArgumentTable:h.argTable];
+            [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN_DIM / 16u, (batch_size + 63u) / 64u, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
             [enc setComputePipelineState:h.psoBatchHcUpSgmmM32];
             [enc setArgumentTable:h.argTable];
-            [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN_DIM / 32u, (batch_size + 31u) / 32u, 1)
+            [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN_DIM / 16u, (batch_size + 31u) / 32u, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
     }
