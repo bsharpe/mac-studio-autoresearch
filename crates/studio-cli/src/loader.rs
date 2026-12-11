@@ -11,11 +11,16 @@ use studio_metal::qwen3::{
     Q3_PACK_INTERLEAVE_SB2, Q3_SCRATCH_OVERHEAD_BYTES, Q3LayerAddrs, Q3ModelAddrs, Q3PackOp,
     Q3QuantTensorAddrs, Q3ShardSlice, Qwen3Metal4Engine, WeightArena, q3_kv_bytes_for_seq_len,
 };
+use studio_metal::qwen4::{
+    Q4_HIDDEN_DIM, Q4_MAX_BATCH_SEQS, Q4_NUM_LAYERS, Q4HyperConnAddrs, Q4LayerAddrs, Q4ModelAddrs,
+    Q4PleAddrs, Qwen4Metal4Engine, q4_total_runtime_bytes,
+};
 use studio_metal::{Metal4Error, require_working_set_fit};
 use studio_model::{
     DEFAULT_MODEL_NAME, QWEN4_MOE_INTERMEDIATE_SIZE, QWEN4_NUM_EXPERTS, QWEN4_NUM_LAYERS,
     QWEN4_SHARED_EXPERT_INTERMEDIATE_SIZE, Qwen3DenseMappedCheckpoint, Qwen3MappedCheckpoint,
-    Qwen4LayerType, Qwen4MappedCheckpoint, Qwen4MoeConfig, is_qwen4_active_gpu_tensor,
+    Qwen4LayerType, Qwen4MappedCheckpoint, Qwen4MoeConfig, Qwen4PleTokenHistory,
+    is_qwen4_active_gpu_tensor,
 };
 
 const TENSOR_ALIGN: usize = 256;
@@ -711,7 +716,6 @@ pub struct Qwen4QuantOffsets {
 }
 
 impl Qwen4QuantOffsets {
-    #[allow(dead_code)]
     pub fn to_gpu_addrs(self, gpu_base: u64) -> Q3QuantTensorAddrs {
         Q3QuantTensorAddrs {
             weight: if self.weight == usize::MAX { 0 } else { gpu_base + self.weight as u64 },
@@ -722,15 +726,23 @@ impl Qwen4QuantOffsets {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-#[allow(dead_code)]
 pub struct Qwen4HyperConnOffsets {
     pub hc_norm: usize,
     pub mix_down: Qwen4QuantOffsets,
     pub mix_up: Qwen4QuantOffsets,
 }
 
+impl Qwen4HyperConnOffsets {
+    pub fn to_gpu_addrs(self, gpu_base: u64) -> Q4HyperConnAddrs {
+        Q4HyperConnAddrs {
+            hc_norm: gpu_base + self.hc_norm as u64,
+            mix_down: self.mix_down.to_gpu_addrs(gpu_base),
+            mix_up: self.mix_up.to_gpu_addrs(gpu_base),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
-#[allow(dead_code)]
 pub struct Qwen4PleOffsets {
     /// Contiguous `key_proj[8192,2048] + value_proj[2048,2048] = [10240,2048]` + `sb2`.
     pub kv_proj: Qwen4QuantOffsets,
@@ -740,8 +752,19 @@ pub struct Qwen4PleOffsets {
     pub conv1d_weight: usize,
 }
 
+impl Qwen4PleOffsets {
+    pub fn to_gpu_addrs(self, gpu_base: u64) -> Q4PleAddrs {
+        Q4PleAddrs {
+            kv_proj: self.kv_proj.to_gpu_addrs(gpu_base),
+            norm_key: gpu_base + self.norm_key as u64,
+            norm_query: gpu_base + self.norm_query as u64,
+            norm_conv: gpu_base + self.norm_conv as u64,
+            conv1d_weight: gpu_base + self.conv1d_weight as u64,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
-#[allow(dead_code)]
 pub struct Qwen4LayerOffsets {
     pub is_full_attn: u32,
     pub full_or_linear_idx: u32,
@@ -770,8 +793,41 @@ pub struct Qwen4LayerOffsets {
     pub shared_down_proj: Qwen4QuantOffsets,
 }
 
+impl Qwen4LayerOffsets {
+    pub fn to_gpu_addrs(self, gpu_base: u64) -> Q4LayerAddrs {
+        let mut out = Q4LayerAddrs {
+            is_full_attn: self.is_full_attn,
+            full_or_linear_idx: self.full_or_linear_idx,
+            attn_hc: self.attn_hc.to_gpu_addrs(gpu_base),
+            mlp_hc: self.mlp_hc.to_gpu_addrs(gpu_base),
+            router_gate_bf16: gpu_base + self.router_gate_bf16 as u64,
+            shared_expert_gate: self.shared_expert_gate.to_gpu_addrs(gpu_base),
+            moe_gate_up_proj: self.moe_gate_up_proj.to_gpu_addrs(gpu_base),
+            moe_down_proj: self.moe_down_proj.to_gpu_addrs(gpu_base),
+            shared_gate_up_proj: self.shared_gate_up_proj.to_gpu_addrs(gpu_base),
+            shared_down_proj: self.shared_down_proj.to_gpu_addrs(gpu_base),
+            ..Default::default()
+        };
+        if self.is_full_attn == 0 {
+            out.lin_in_proj_qkvzab = self.lin_in_proj_qkvzab.to_gpu_addrs(gpu_base);
+            out.lin_out_proj = self.lin_out_proj.to_gpu_addrs(gpu_base);
+            out.lin_conv1d_weight = gpu_base + self.lin_conv1d_weight as u64;
+            out.lin_a_log = gpu_base + self.lin_a_log as u64;
+            out.lin_dt_bias = gpu_base + self.lin_dt_bias as u64;
+            out.lin_norm_weight = gpu_base + self.lin_norm_weight as u64;
+        } else {
+            out.full_qkv_idx_proj = self.full_qkv_idx_proj.to_gpu_addrs(gpu_base);
+            out.full_o_proj = self.full_o_proj.to_gpu_addrs(gpu_base);
+            out.full_q_norm = gpu_base + self.full_q_norm as u64;
+            out.full_k_norm = gpu_base + self.full_k_norm as u64;
+            out.full_idx_q_norm = gpu_base + self.full_idx_q_norm as u64;
+            out.full_idx_k_norm = gpu_base + self.full_idx_k_norm as u64;
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct Qwen4ModelOffsets {
     pub embed_tokens: Qwen4QuantOffsets,
     pub final_hc_mixer: Qwen4HyperConnOffsets,
@@ -781,20 +837,214 @@ pub struct Qwen4ModelOffsets {
     pub layers: Vec<Qwen4LayerOffsets>,
 }
 
+impl Qwen4ModelOffsets {
+    pub fn to_gpu_addrs(&self, gpu_base: u64) -> Result<Q4ModelAddrs> {
+        if self.layers.len() != Q4_NUM_LAYERS {
+            anyhow::bail!(
+                "Qwen4ModelOffsets has {} layers, expected {Q4_NUM_LAYERS}",
+                self.layers.len()
+            );
+        }
+        let mut layers = [Q4LayerAddrs::default(); Q4_NUM_LAYERS];
+        for (i, l) in self.layers.iter().enumerate() {
+            layers[i] = l.to_gpu_addrs(gpu_base);
+        }
+        Ok(Q4ModelAddrs {
+            embed_tokens: self.embed_tokens.to_gpu_addrs(gpu_base),
+            final_hc_mixer: self.final_hc_mixer.to_gpu_addrs(gpu_base),
+            final_norm: 0, // Qwen4 has no separate final norm after final_hc_mixer
+            lm_head: self.lm_head.to_gpu_addrs(gpu_base),
+            ple_layer_idx: self.ple_layer_idx,
+            _pad: 0,
+            ple: self.ple.to_gpu_addrs(gpu_base),
+            layers,
+        })
+    }
+}
+
 #[derive(Debug)]
-#[allow(dead_code)]
 pub struct Qwen4ArenaPlan {
     pub ops: Vec<Q3PackOp>,
     pub total_arena_bytes: usize,
+    #[allow(dead_code)]
     pub active_tensor_count: usize,
+    #[allow(dead_code)]
     pub skipped_non_arena_count: usize,
     pub offsets: Qwen4ModelOffsets,
+}
+
+/// CPU-side PLE n-gram embedding gatherer backed directly by the mmap'd safetensors shards.
+/// Keeps the 16 PLE n-gram tables (`10.73 GiB`) outside the wired GPU `WeightArena`.
+pub struct Qwen4PleGatherer {
+    ckpt: Qwen4MappedCheckpoint,
+}
+
+impl Qwen4PleGatherer {
+    pub fn new(ckpt: Qwen4MappedCheckpoint) -> Self {
+        Self { ckpt }
+    }
+
+    pub fn checkpoint(&self) -> &Qwen4MappedCheckpoint {
+        &self.ckpt
+    }
+
+    pub fn eos_token_id(&self) -> u32 {
+        self.ckpt.config.text_config.ple_eos_token_id()
+    }
+
+    pub fn new_history(&self) -> Qwen4PleTokenHistory {
+        Qwen4PleTokenHistory::new(self.eos_token_id())
+    }
+
+    pub fn gather_token(
+        &self,
+        token_id: u32,
+        history: &mut Qwen4PleTokenHistory,
+        out_2048: &mut [f32],
+    ) -> Result<()> {
+        self.ckpt
+            .gather_ple_embed_token(token_id, history, out_2048)
+            .context("failed to gather Qwen4 PLE n-gram embedding for token")
+    }
+
+    pub fn gather_batch(
+        &self,
+        token_ids: &[u32],
+        history: &mut Qwen4PleTokenHistory,
+    ) -> Result<Vec<f32>> {
+        self.ckpt
+            .gather_ple_embed_batch(token_ids, history)
+            .context("failed to gather Qwen4 PLE n-gram embeddings for batch")
+    }
+
+    pub fn gather_multi_seq(
+        &self,
+        seq_slots: &[u32],
+        token_ids: &[u32],
+        histories: &mut [Qwen4PleTokenHistory],
+    ) -> Result<Vec<f32>> {
+        if seq_slots.len() != token_ids.len() {
+            anyhow::bail!(
+                "gather_multi_seq length mismatch: seq_slots={} vs token_ids={}",
+                seq_slots.len(),
+                token_ids.len()
+            );
+        }
+        let histories_len = histories.len();
+        let mut out = vec![0.0f32; token_ids.len() * Q4_HIDDEN_DIM];
+        for (i, (&slot, &tok)) in seq_slots.iter().zip(token_ids.iter()).enumerate() {
+            let hist = histories.get_mut(slot as usize).ok_or_else(|| {
+                anyhow!("PLE history seq_slot {slot} out of bounds (len={histories_len})")
+            })?;
+            let start = i * Q4_HIDDEN_DIM;
+            self.gather_token(tok, hist, &mut out[start..start + Q4_HIDDEN_DIM])?;
+        }
+        Ok(out)
+    }
+}
+
+/// Loads a validated Qwen4-35B-A3B checkpoint via `./models/<model_name>`, packs only the
+/// `18.39 GiB` active text tensors into a wired GPU `WeightArena`, and returns the live
+/// `Qwen4Metal4Engine` alongside `Qwen4PleGatherer` (keeping the mmap'd shards alive for
+/// zero-GPU-memory CPU PLE n-gram gathers).
+pub fn load_qwen4_engine_for_model(
+    repo_root: &Path,
+    model_name: &str,
+    max_seq_len: u32,
+    max_snapshot_slots: u32,
+) -> Result<(Qwen4Metal4Engine, Qwen4PleGatherer, LoadTimings)> {
+    let max_active_seqs = if max_snapshot_slots > 0 {
+        Q4_MAX_BATCH_SEQS as u32
+    } else {
+        8
+    };
+    load_qwen4_engine_with_slots(
+        repo_root,
+        model_name,
+        max_seq_len,
+        max_active_seqs,
+        max_snapshot_slots,
+    )
+}
+
+pub fn load_qwen4_engine_with_slots(
+    repo_root: &Path,
+    model_name: &str,
+    max_seq_len: u32,
+    max_active_seqs: u32,
+    max_snapshot_slots: u32,
+) -> Result<(Qwen4Metal4Engine, Qwen4PleGatherer, LoadTimings)> {
+    let t_total = Instant::now();
+    let ckpt = Qwen4MappedCheckpoint::open_from_repo_root(repo_root, model_name)
+        .with_context(|| format!("failed to open Qwen4 checkpoint './models/{model_name}'"))?;
+    let resolved_snapshot = ckpt.inspection().resolved_snapshot;
+    let mmap_ms = ckpt.mmap_load_ms;
+
+    // 1. Plan 256-byte-aligned active-text GPU WeightArena (~18.39 GiB; excludes 16 PLE n-gram tables).
+    let plan = plan_qwen4_weight_arena(&ckpt)?;
+    let total_bytes = plan.total_arena_bytes;
+
+    // 2. Pre-flight working-set check BEFORE allocating the 18.39 GiB WeightArena.
+    let total_gpu_needed = (total_bytes as u64).saturating_add(q4_total_runtime_bytes(
+        max_seq_len,
+        max_active_seqs,
+        max_snapshot_slots,
+    ));
+    require_working_set_fit(
+        total_gpu_needed,
+        &format!(
+            "Qwen4-35B-A3B active weights (18.39 GiB) + BF16 KV ({max_seq_len} ctx) + BF16 indexer + {max_active_seqs} active / {max_snapshot_slots} snap recurrent states + scratch"
+        ),
+    )?;
+
+    // 3. Allocate ONE single unified Metal 4 weight buffer (~18.39 GiB).
+    let t_alloc = Instant::now();
+    let arena =
+        WeightArena::alloc(total_bytes).context("failed to allocate Qwen4 Metal weight arena")?;
+    let arena_alloc_ms = t_alloc.elapsed().as_secs_f64() * 1000.0;
+
+    // 4. Resolve GPU addresses for every active text tensor in Q4ModelAddrs.
+    let addrs = plan.offsets.to_gpu_addrs(arena.gpu_addr())?;
+
+    // 5. Zero-copy wrap all mmap'd shards and execute GPU weight packing in parallel with PSO build.
+    let shard_slices: Vec<Q3ShardSlice> = ckpt
+        .shards
+        .iter()
+        .map(|s| Q3ShardSlice {
+            ptr: s.mmap.as_ptr(),
+            len: s.mmap.len(),
+        })
+        .collect();
+
+    let (engine, parallel_pack_ms, engine_init_ms) = Qwen4Metal4Engine::new_with_gpu_pack(
+        arena,
+        &addrs,
+        &shard_slices,
+        &plan.ops,
+        max_seq_len,
+        max_active_seqs,
+        max_snapshot_slots,
+        ckpt.config.text_config.rms_norm_eps as f32,
+        ckpt.config.text_config.effective_rope_theta() as f32,
+    )
+    .context("failed to initialize Qwen4Metal4Engine with GPU pack")?;
+
+    let timings = LoadTimings {
+        mmap_ms,
+        arena_alloc_ms,
+        parallel_pack_ms,
+        engine_init_ms,
+        total_cold_load_ms: t_total.elapsed().as_secs_f64() * 1000.0,
+        arena_bytes: total_bytes,
+        resolved_snapshot,
+    };
+
+    Ok((engine, Qwen4PleGatherer::new(ckpt), timings))
 }
 
 /// Plans the 256-byte-aligned unified GPU `WeightArena` (~18.39 GiB) and `Q3PackOp` GPU-pack
 /// descriptors for a validated `Qwen4MappedCheckpoint`, strictly keeping the 16 PLE n-gram tables
 /// (10.73 GiB) and any `model.vision_tower.*` tensors OUTSIDE `WeightArena`.
-#[allow(dead_code)]
 pub fn plan_qwen4_weight_arena(ckpt: &Qwen4MappedCheckpoint) -> Result<Qwen4ArenaPlan> {
     let mut locs: HashMap<String, TensorSliceLoc> = HashMap::with_capacity(2300);
     let mut skipped_non_arena = 0usize;

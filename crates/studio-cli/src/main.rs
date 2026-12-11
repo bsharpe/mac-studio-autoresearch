@@ -14,19 +14,31 @@ use studio_metal::draft::QD_DEFAULT_MAX_SEQ_LEN;
 use studio_metal::qwen3::{
     Q3_KV_BYTES_PER_TOKEN, Q3_SCRATCH_OVERHEAD_BYTES, q3_kv_bytes_for_seq_len,
 };
+use studio_metal::qwen4::{
+    Q4_HIDDEN_DIM, Q4_KV_BLOCK_SIZE, Q4_MAX_BATCH_TOKENS, Q4_VOCAB_SIZE, Q4BatchRequest,
+    Q4StageProfile, Qwen4Metal4Engine,
+};
 use studio_metal::{
     BandwidthProbe, Dequant4Probe, DeviceInfo, Metal4Runtime, VecAddProbe, require_metal4_apple9,
 };
 use studio_model::{
     DEFAULT_MODEL_NAME, MAX_CONTEXT_SUPPORTED, MIN_CONTEXT_FLOOR, ModelFamily,
     QWEN4_INDEXER_CACHE_BYTES_PER_TOKEN_BF16, QWEN4_KV_BYTES_PER_TOKEN_FP16,
-    Qwen3MappedCheckpoint, Qwen4MappedCheckpoint, detect_model_family, validate_model_name,
+    Qwen3MappedCheckpoint, Qwen4MappedCheckpoint, Qwen4PleTokenHistory, detect_model_family,
+    validate_model_name,
 };
-use studio_serve::chat_template::{ChatMessage, MessageContent, render_qwen3_chat_template};
+use studio_serve::chat_template::{
+    ChatMessage, MessageContent, render_qwen3_chat_template, render_qwen4_chat_template,
+};
+use studio_serve::hybrid_cache::{
+    DEFAULT_HYBRID_SNAPSHOT_SLOTS, MAX_RECOMMENDED_SNAPSHOT_SLOTS, MIN_RECOMMENDED_SNAPSHOT_SLOTS,
+};
 use studio_serve::sampler::{SamplingParams, TokenSampler};
-use studio_serve::scheduler::spawn_scheduler_with_draft;
+use studio_serve::scheduler::{
+    HybridServingEngine, spawn_hybrid_scheduler, spawn_scheduler_with_draft,
+};
 use studio_serve::server::{AppState, SERVED_MODEL_ID, serve_http};
-use studio_serve::tokenizer::Qwen3Tokenizer;
+use studio_serve::tokenizer::{ModelTokenizer, Qwen3Tokenizer};
 
 #[derive(Serialize)]
 struct FullProbeReport {
@@ -94,10 +106,11 @@ fn main() -> Result<()> {
                     }
                 }
                 ModelFamily::Qwen4Moe => {
-                    let _ckpt = Qwen4MappedCheckpoint::open_from_repo_root(Path::new(&cwd), &model_name)?;
-                    bail!(
-                        "Qwen4 parity for './models/{model_name}' requires studio-metal::qwen4 runtime integration and evals/golden_qwen4_35b_a3b_4bit.json (schema validation passed)"
-                    );
+                    if args.iter().any(|a| a == "--batch") {
+                        parity::run_qwen4_batch_parity_check(Path::new(&cwd), &model_name)
+                    } else {
+                        cmd_qwen4_parity(json_mode, &model_name)
+                    }
                 }
             }
         }
@@ -113,10 +126,11 @@ fn main() -> Result<()> {
                     }
                 }
                 ModelFamily::Qwen4Moe => {
-                    let _ckpt = Qwen4MappedCheckpoint::open_from_repo_root(Path::new(&cwd), &model_name)?;
-                    bail!(
-                        "Qwen4 profiling for './models/{model_name}' requires studio-metal::qwen4 runtime integration (schema validation passed)"
-                    );
+                    if args.iter().any(|a| a == "--batch") {
+                        cmd_qwen4_profile_batch(&model_name)
+                    } else {
+                        cmd_qwen4_profile(json_mode, &model_name)
+                    }
                 }
             }
         }
@@ -127,13 +141,12 @@ fn main() -> Result<()> {
             let decode_tokens = parse_usize_flag(&args, "--tokens").unwrap_or(256);
             let max_seq_len =
                 resolve_max_seq_len_for_family(parse_usize_flag(&args, "--max-seq-len"), family)?;
+            let prompt_tokens = parse_usize_flag(&args, "--prompt-tokens")
+                .or_else(|| args.iter().any(|a| a == "--32k").then_some(32_768));
             match family {
                 ModelFamily::Qwen3Moe => cmd_bench(json_mode, decode_tokens, max_seq_len),
                 ModelFamily::Qwen4Moe => {
-                    let _ckpt = Qwen4MappedCheckpoint::open_from_repo_root(Path::new(&cwd), &model_name)?;
-                    bail!(
-                        "Qwen4 benchmark for './models/{model_name}' (max_seq_len={max_seq_len}, tokens={decode_tokens}) requires studio-metal::qwen4 runtime integration (schema validation passed)"
-                    );
+                    cmd_qwen4_bench(json_mode, &model_name, decode_tokens, max_seq_len, prompt_tokens)
                 }
             }
         }
@@ -153,10 +166,7 @@ fn main() -> Result<()> {
                     cmd_generate(&model_name, &prompt, system.as_deref(), max_tokens, temperature, max_seq_len)
                 }
                 ModelFamily::Qwen4Moe => {
-                    let _ckpt = Qwen4MappedCheckpoint::open_from_repo_root(Path::new(&cwd), &model_name)?;
-                    bail!(
-                        "Qwen4 generate for './models/{model_name}' (max_seq_len={max_seq_len}) requires studio-metal::qwen4 and studio-serve multi-model integration (schema validation passed)"
-                    );
+                    cmd_qwen4_generate(&model_name, &prompt, system.as_deref(), max_tokens, temperature, max_seq_len)
                 }
             }
         }
@@ -168,13 +178,12 @@ fn main() -> Result<()> {
             let port = parse_usize_flag(&args, "--port").unwrap_or(8080) as u16;
             let max_seq_len =
                 resolve_max_seq_len_for_family(parse_usize_flag(&args, "--max-seq-len"), family)?;
+            let snapshot_slots = parse_usize_flag(&args, "--snapshot-slots")
+                .unwrap_or(DEFAULT_HYBRID_SNAPSHOT_SLOTS);
             match family {
                 ModelFamily::Qwen3Moe => cmd_serve(&model_name, &host, port, max_seq_len),
                 ModelFamily::Qwen4Moe => {
-                    let _ckpt = Qwen4MappedCheckpoint::open_from_repo_root(Path::new(&cwd), &model_name)?;
-                    bail!(
-                        "Qwen4 serve for './models/{model_name}' (max_seq_len={max_seq_len}) requires studio-metal::qwen4 and studio-serve hybrid prefix-cache integration (schema validation passed)"
-                    );
+                    cmd_qwen4_serve(&model_name, &host, port, max_seq_len, snapshot_slots)
                 }
             }
         }
@@ -958,6 +967,813 @@ fn cmd_serve(model_name: &str, host: &str, port: u16, max_seq_len: u32) -> Resul
         "[studio serve] Model: {SERVED_MODEL_ID} (snapshot {snapshot}) | KV: strict 16-bit bfloat16 ({num_blocks} x 16-tok blocks = {max_seq_len} ctx)"
     );
     eprintln!("[studio serve] Speculative decoding: PLD 6-gram active | Draft model: {draft_status}");
+    eprintln!(
+        "[studio serve] Listening on http://{addr}  (GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions)"
+    );
+
+    let state = AppState {
+        scheduler,
+        tokenizer,
+        model_snapshot: snapshot,
+        max_seq_len,
+        hardware_model: device.hw_model,
+        gpu_name: device.device_name,
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(serve_http(addr, state))
+}
+
+// ============================================================================
+// Qwen4-35B-A3B CLI Commands & HybridServingEngine Adapter
+// ============================================================================
+
+fn cmd_qwen4_parity(json_mode: bool, model_name: &str) -> Result<()> {
+    let cwd = env::current_dir()?;
+    let report = parity::run_qwen4_parity_check(Path::new(&cwd), model_name)?;
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Qwen4-35B-A3B Metal 4 Parity: {} | cold_load={:.0} ms (pack={:.0} ms)",
+            if report.passed { "PASS" } else { "FAIL" },
+            report.cold_load_ms,
+            report.parallel_pack_ms
+        );
+        println!(
+            "  Overall Top-1 Exact Match: {}/{} ({:.2}%) | min_topk_cos={:.6} | max_topk_logit_err={:.5}",
+            report.total_top1_exact,
+            report.total_steps,
+            report.overall_top1_rate * 100.0,
+            report.min_topk_cosine_sim,
+            report.max_topk_logit_abs_err
+        );
+        println!(
+            "  Prefill-vs-Decode Parity:  {} (cos={:.6}, max_abs_err={:.5}) | Sparse Indexer: {}/{} layers exact",
+            if report.prefill_vs_decode_passed { "PASS" } else { "FAIL" },
+            report.prefill_vs_decode_cos,
+            report.prefill_vs_decode_max_abs_err,
+            report.sparse_indexer_layers_exact,
+            report.sparse_indexer_layers_checked
+        );
+        for c in &report.cases {
+            println!(
+                "  Case {:20} ({:4} tok): {}/{} exact | min_cos={:.6} | max_err={:.5} | router_top1={}/{} | mean_gpu={:.2} ms ({:.1} tok/s)",
+                c.id,
+                c.prompt_tokens,
+                c.top1_exact_matches,
+                c.steps_checked,
+                c.min_topk_cosine_sim,
+                c.max_topk_logit_abs_err,
+                c.router_top1_matches,
+                c.router_layers_checked,
+                c.mean_gpu_step_ms,
+                1000.0 / c.mean_gpu_step_ms.max(1e-6)
+            );
+            for ld in &c.layer_diffs {
+                println!(
+                    "    {:14}: l2 exp={:8.4} got={:8.4} (rel={:.2e}) head8_err={:.2e}",
+                    ld.stage, ld.expected_l2, ld.actual_l2, ld.l2_rel_err, ld.head8_max_abs_err
+                );
+            }
+            for id in &c.indexer_diffs {
+                if !id.matched {
+                    println!(
+                        "    INDEXER MISMATCH [{} layer_{}]: {}/{} exact | missing={:?} extra={:?}",
+                        id.phase,
+                        id.layer_idx,
+                        id.exact_overlap,
+                        id.expected_count,
+                        id.sample_missing,
+                        id.sample_extra
+                    );
+                }
+            }
+            if let Some(ref m) = c.first_mismatch {
+                println!("    FIRST MISMATCH: {m}");
+            }
+        }
+    }
+    if !report.passed {
+        bail!(
+            "Qwen4 parity gate failed: top1={}/{} min_cos={:.6} max_err={:.5} prefill_vs_decode={} sparse_indexer={}/{}",
+            report.total_top1_exact,
+            report.total_steps,
+            report.min_topk_cosine_sim,
+            report.max_topk_logit_abs_err,
+            report.prefill_vs_decode_passed,
+            report.sparse_indexer_layers_exact,
+            report.sparse_indexer_layers_checked
+        );
+    }
+    Ok(())
+}
+
+fn cmd_qwen4_profile(json_mode: bool, model_name: &str) -> Result<()> {
+    let cwd = env::current_dir()?;
+    let (mut engine, ple, _) =
+        loader::load_qwen4_engine_with_slots(Path::new(&cwd), model_name, 2048, 1, 0)?;
+    engine.reset_seq_state(0)?;
+    let mut history = ple.new_history();
+    let mut ple_buf = vec![0.0f32; Q4_HIDDEN_DIM];
+
+    for i in 0..8u32 {
+        ple.gather_token(100 + i, &mut history, &mut ple_buf)?;
+        let _ = engine.forward_token(100 + i, i, 0, Some(&ple_buf), true, false)?;
+    }
+
+    let iters = 16u32;
+    let mut avg = Q4StageProfile::default();
+    for i in 0..iters {
+        ple.gather_token(200 + i, &mut history, &mut ple_buf)?;
+        let p = engine.profile_token(200 + i, 8 + i, 0, Some(&ple_buf))?;
+        avg.total_gpu_ms += p.total_gpu_ms;
+        avg.embed_ms += p.embed_ms;
+        avg.ple_ms += p.ple_ms;
+        avg.hc_ms += p.hc_ms;
+        avg.linear_attn_ms += p.linear_attn_ms;
+        avg.full_attn_ms += p.full_attn_ms;
+        avg.indexer_ms += p.indexer_ms;
+        avg.router_ms += p.router_ms;
+        avg.moe_gate_up_ms += p.moe_gate_up_ms;
+        avg.moe_down_ms += p.moe_down_ms;
+        avg.lm_head_ms += p.lm_head_ms;
+        avg.argmax_ms += p.argmax_ms;
+        avg.accounted_ms += p.accounted_ms;
+    }
+    let d = iters as f64;
+    avg.total_gpu_ms /= d;
+    avg.embed_ms /= d;
+    avg.ple_ms /= d;
+    avg.hc_ms /= d;
+    avg.linear_attn_ms /= d;
+    avg.full_attn_ms /= d;
+    avg.indexer_ms /= d;
+    avg.router_ms /= d;
+    avg.moe_gate_up_ms /= d;
+    avg.moe_down_ms /= d;
+    avg.lm_head_ms /= d;
+    avg.argmax_ms /= d;
+    avg.accounted_ms /= d;
+
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&avg)?);
+    } else {
+        println!(
+            "Qwen4 Metal 4 MTL4CounterHeap Per-Stage Profile (avg of {iters} decode steps, total={:.3} ms = {:.1} tok/s):",
+            avg.total_gpu_ms,
+            1000.0 / avg.total_gpu_ms.max(1e-6)
+        );
+        let rows: [(&str, f64); 11] = [
+            ("moe_gate_up (40x8+sh)", avg.moe_gate_up_ms),
+            ("moe_down    (40x8+sh)", avg.moe_down_ms),
+            ("linear_attn (30xDN)", avg.linear_attn_ms),
+            ("hc_mix      (81)", avg.hc_ms),
+            ("lm_head     (248k)", avg.lm_head_ms),
+            ("full_attn   (10xGQA)", avg.full_attn_ms),
+            ("router_bf16 (40)", avg.router_ms),
+            ("indexer     (10)", avg.indexer_ms),
+            ("ple_block   (layer 1)", avg.ple_ms),
+            ("argmax      (248k)", avg.argmax_ms),
+            ("embed_q4    (1)", avg.embed_ms),
+        ];
+        println!("  {:24} {:>8} {:>7}", "Stage", "Time(ms)", "Share");
+        for (name, ms) in rows {
+            let pct = (ms / avg.total_gpu_ms.max(1e-6)) * 100.0;
+            println!("  {:24} {:8.3} {:6.1}%", name, ms, pct);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_qwen4_profile_batch(model_name: &str) -> Result<()> {
+    let cwd = env::current_dir()?;
+    let (mut engine, ple, _) =
+        loader::load_qwen4_engine_with_slots(Path::new(&cwd), model_name, 36_864, 8, 0)?;
+    let pt: Vec<u32> = (0..(36_864 / Q4_KV_BLOCK_SIZE) as u32).collect();
+    let toks128: Vec<u32> = (100..228).collect();
+    let toks512: Vec<u32> = (100..612).collect();
+    let toks1024: Vec<u32> = (100..1124).collect();
+
+    for s in 0..8u32 {
+        engine.reset_seq_state(s)?;
+    }
+    let mut history = ple.new_history();
+
+    let run_prefill_prof = |engine: &mut Qwen4Metal4Engine,
+                            history: &mut Qwen4PleTokenHistory,
+                            toks: &[u32],
+                            start_pos: u32,
+                            want_logits: bool|
+     -> Result<Q4StageProfile> {
+        let pos: Vec<u32> = (start_pos..start_pos + toks.len() as u32).collect();
+        let sids = vec![0u32; toks.len()];
+        let logit_idx = [(toks.len() - 1) as u32];
+        let ple_embeds = ple.gather_batch(toks, history)?;
+        let req = Q4BatchRequest {
+            token_ids: toks,
+            positions: &pos,
+            seq_ids: &sids,
+            logit_indices: if want_logits { &logit_idx } else { &[] },
+            seq_page_tables: &pt,
+            page_table_seq_slots: Some(&[0]),
+            num_seqs: 1,
+            page_table_stride: pt.len() as u32,
+            is_single_seq_prefill: true,
+            ple_embeds: Some(&ple_embeds),
+        };
+        Ok(engine.profile_batch(&req)?)
+    };
+
+    // Warmup
+    let _ = run_prefill_prof(&mut engine, &mut history, &toks128, 0, false)?;
+
+    let p_pre4k = run_prefill_prof(&mut engine, &mut history, &toks128, 4096, false)?;
+    let p_pre16k = run_prefill_prof(&mut engine, &mut history, &toks128, 16384, false)?;
+    let p_pre512_16k = run_prefill_prof(&mut engine, &mut history, &toks512, 16384, false)?;
+    let p_pre1024_16k = run_prefill_prof(&mut engine, &mut history, &toks1024, 16384, false)?;
+    let p_warm32k = run_prefill_prof(&mut engine, &mut history, &toks128[..29], 32768, true)?;
+
+    let mut histories: Vec<_> = (0..8).map(|_| ple.new_history()).collect();
+    let run_decode_prof = |engine: &mut Qwen4Metal4Engine,
+                           histories: &mut [Qwen4PleTokenHistory],
+                           c: usize,
+                           base_pos: u32|
+     -> Result<Q4StageProfile> {
+        let slots: Vec<u32> = (0..c as u32).collect();
+        let toks: Vec<u32> = (0..c as u32).map(|i| 100 + 100 * i).collect();
+        let poss: Vec<u32> = (0..c as u32).map(|i| base_pos + i).collect();
+        let logit_idx: Vec<u32> = (0..c as u32).collect();
+        let stride = (base_pos as usize / Q4_KV_BLOCK_SIZE) + 16;
+        let mut flat_pts = vec![0u32; c * stride];
+        for r in 0..c {
+            flat_pts[r * stride..(r + 1) * stride].copy_from_slice(&pt[..stride]);
+        }
+        let ple_embeds = ple.gather_multi_seq(&slots, &toks, histories)?;
+        let req = Q4BatchRequest {
+            token_ids: &toks,
+            positions: &poss,
+            seq_ids: &slots,
+            logit_indices: &logit_idx,
+            seq_page_tables: &flat_pts,
+            page_table_seq_slots: Some(&slots),
+            num_seqs: c as u32,
+            page_table_stride: stride as u32,
+            is_single_seq_prefill: false,
+            ple_embeds: Some(&ple_embeds),
+        };
+        Ok(engine.profile_batch(&req)?)
+    };
+
+    let p_c4 = run_decode_prof(&mut engine, &mut histories, 4, 4096)?;
+    let p_c4_32k = run_decode_prof(&mut engine, &mut histories, 4, 32768)?;
+
+    let mut ple_buf = vec![0.0f32; Q4_HIDDEN_DIM];
+    ple.gather_token(500, &mut history, &mut ple_buf)?;
+    let p_c1_32k = engine.profile_token(500, 32768, 0, Some(&ple_buf))?;
+
+    let mut unprofiled = Vec::new();
+    for (c, base_pos) in [(2usize, 4096u32), (4, 4096), (8, 4096), (4, 32768), (8, 32768)] {
+        let slots: Vec<u32> = (0..c as u32).collect();
+        let toks: Vec<u32> = (0..c as u32).map(|i| 100 + 100 * i).collect();
+        let poss: Vec<u32> = (0..c as u32).map(|i| base_pos + i).collect();
+        let logit_idx: Vec<u32> = (0..c as u32).collect();
+        let stride = (base_pos as usize / Q4_KV_BLOCK_SIZE) + 16;
+        let mut flat_pts = vec![0u32; c * stride];
+        for r in 0..c {
+            flat_pts[r * stride..(r + 1) * stride].copy_from_slice(&pt[..stride]);
+        }
+        let mut gpu = Vec::new();
+        let mut next_ids = Vec::new();
+        for _ in 0..16 {
+            let ple_embeds = ple.gather_multi_seq(&slots, &toks, &mut histories)?;
+            let req = Q4BatchRequest {
+                token_ids: &toks,
+                positions: &poss,
+                seq_ids: &slots,
+                logit_indices: &logit_idx,
+                seq_page_tables: &flat_pts,
+                page_table_seq_slots: Some(&slots),
+                num_seqs: c as u32,
+                page_table_stride: stride as u32,
+                is_single_seq_prefill: false,
+                ple_embeds: Some(&ple_embeds),
+            };
+            let out = engine.forward_batch(&req)?;
+            gpu.push(out.gpu_ms);
+            next_ids = out.next_token_ids[..c].to_vec();
+        }
+        gpu.sort_by(|a, b| a.total_cmp(b));
+        unprofiled.push((c, base_pos, gpu[gpu.len() / 2], gpu[0], next_ids));
+    }
+
+    for (label, p, ntok) in [
+        ("Qwen4 Prefill B=128 @ 4k", p_pre4k, 128.0),
+        ("Qwen4 Prefill B=128 @ 16k", p_pre16k, 128.0),
+        ("Qwen4 Prefill B=512 @ 16k", p_pre512_16k, 512.0),
+        ("Qwen4 Prefill B=1024 @ 16k", p_pre1024_16k, 1024.0),
+        ("Qwen4 Warm Delta B=29 @ 32k", p_warm32k, 29.0),
+        ("Qwen4 Decode C=4 @ 4k", p_c4, 4.0),
+        ("Qwen4 Decode C=4 @ 32k", p_c4_32k, 4.0),
+        ("Qwen4 Decode C=1 @ 32k", p_c1_32k, 1.0),
+    ] {
+        println!(
+            "\n=== {label}: total={:.2} ms ({:.1} tok/s) ===",
+            p.total_gpu_ms,
+            ntok * 1000.0 / p.total_gpu_ms.max(1e-6)
+        );
+        for (name, ms) in [
+            ("embed", p.embed_ms),
+            ("ple", p.ple_ms),
+            ("hc_mix", p.hc_ms),
+            ("linear_attn", p.linear_attn_ms),
+            ("indexer", p.indexer_ms),
+            ("full_attn", p.full_attn_ms),
+            ("router", p.router_ms),
+            ("moe_gate_up", p.moe_gate_up_ms),
+            ("moe_down", p.moe_down_ms),
+            ("lm_head", p.lm_head_ms),
+            ("argmax", p.argmax_ms),
+        ] {
+            println!(
+                "  {:14}: {:7.2} ms ({:5.1}%)",
+                name,
+                ms,
+                100.0 * ms / p.total_gpu_ms.max(1e-6)
+            );
+        }
+    }
+    println!();
+    for (c, base_pos, med, min, next_ids) in unprofiled {
+        println!(
+            "Qwen4 Unprofiled Decode C={c} @ {}k: median={med:.2} ms ({:.1} tok/s) min={min:.2} ms next={next_ids:?}",
+            base_pos / 1024,
+            c as f64 * 1000.0 / med.max(1e-6)
+        );
+    }
+    Ok(())
+}
+
+fn cmd_qwen4_bench(
+    json_mode: bool,
+    model_name: &str,
+    decode_tokens: usize,
+    max_seq_len: u32,
+    prompt_tokens: Option<usize>,
+) -> Result<()> {
+    let cwd = env::current_dir()?;
+    let report = parity::run_qwen4_decode_bench(
+        Path::new(&cwd),
+        model_name,
+        decode_tokens,
+        max_seq_len,
+        prompt_tokens,
+    )?;
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Qwen4-35B-A3B Metal 4 Real Decode Benchmark (KV: {}, max_seq_len={}, prompt_tokens={}):",
+            report.kv_precision, report.max_seq_len, report.prompt_tokens
+        );
+        println!(
+            "  Cold Load:         {:.3} s (parallel pack: {:.0} ms) [mlx-lm baseline: 5.211 s]",
+            report.cold_load_s, report.parallel_pack_ms
+        );
+        println!(
+            "  Prefill:           {:.1} ms ({:.1} tok/s)",
+            report.prefill_wall_ms,
+            (report.prompt_tokens as f64) * 1000.0 / report.prefill_wall_ms.max(1e-6)
+        );
+        println!(
+            "  Decode TPS (wall): {:.1} tok/s ({:.2} ms/tok) [mlx-lm baseline: 74.9 short / 65.8 @ 32k]",
+            report.decode_tps_wall, report.mean_host_step_ms
+        );
+        println!(
+            "  Decode TPS (GPU):  {:.1} tok/s ({:.2} ms/tok) -> {:.1} GB/s ({:.1}% of 546 GB/s)",
+            report.decode_tps_gpu,
+            report.mean_gpu_step_ms,
+            report.effective_bandwidth_gbps,
+            report.pct_of_546gbps
+        );
+    }
+    Ok(())
+}
+
+fn cmd_qwen4_generate(
+    model_name: &str,
+    prompt: &str,
+    system: Option<&str>,
+    max_tokens: usize,
+    temperature: f32,
+    max_seq_len: u32,
+) -> Result<()> {
+    let cwd = env::current_dir()?;
+    let tokenizer = ModelTokenizer::from_model_name(Path::new(&cwd), model_name)?;
+    let (mut engine, ple, timings) =
+        loader::load_qwen4_engine_with_slots(Path::new(&cwd), model_name, max_seq_len, 1, 0)?;
+
+    let mut messages = Vec::new();
+    if let Some(sys) = system {
+        messages.push(ChatMessage {
+            role: "system".into(),
+            content: Some(MessageContent::Text(sys.into())),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        });
+    }
+    messages.push(ChatMessage {
+        role: "user".into(),
+        content: Some(MessageContent::Text(prompt.into())),
+        tool_calls: None,
+        tool_call_id: None,
+        name: None,
+    });
+    let rendered = render_qwen4_chat_template(&messages, &[], true);
+    let prompt_ids = tokenizer.encode(&rendered)?;
+
+    let total_blocks = ((prompt_ids.len() + max_tokens) + (Q4_KV_BLOCK_SIZE - 1)) / Q4_KV_BLOCK_SIZE;
+    let pt: Vec<u32> = (0..total_blocks as u32).collect();
+
+    engine.reset_seq_state(0)?;
+    let mut ple_history = ple.new_history();
+    let mut ple_buf = vec![0.0f32; Q4_HIDDEN_DIM];
+
+    let mut sampler = TokenSampler::new(SamplingParams {
+        temperature,
+        top_p: tokenizer.defaults().top_p,
+        top_k: tokenizer.defaults().top_k,
+        repetition_penalty: if temperature <= 1e-6 {
+            1.0
+        } else {
+            tokenizer.defaults().repetition_penalty
+        },
+        seed: None,
+    });
+    let mut history = prompt_ids.clone();
+
+    let t0 = Instant::now();
+    let mut pos = 0u32;
+    let mut next_tok = 0u32;
+    for chunk in prompt_ids.chunks(Q4_MAX_BATCH_TOKENS) {
+        let is_last = (pos as usize) + chunk.len() == prompt_ids.len();
+        if chunk.len() == 1 {
+            ple.gather_token(chunk[0], &mut ple_history, &mut ple_buf)?;
+            let step = engine.forward_token_paged(chunk[0], pos, 0, Some(&ple_buf), &pt, is_last)?;
+            pos += 1;
+            if is_last {
+                next_tok = if sampler.is_greedy() {
+                    step.next_token_id
+                } else {
+                    sampler.sample(engine.logits(), &history[history.len().saturating_sub(64)..])
+                };
+            }
+        } else {
+            let pos_vec: Vec<u32> = (pos..pos + chunk.len() as u32).collect();
+            let sid_vec = vec![0u32; chunk.len()];
+            let logit_idx = [(chunk.len() - 1) as u32];
+            let ple_embeds = ple.gather_batch(chunk, &mut ple_history)?;
+            let req = Q4BatchRequest {
+                token_ids: chunk,
+                positions: &pos_vec,
+                seq_ids: &sid_vec,
+                logit_indices: if is_last { &logit_idx } else { &[] },
+                seq_page_tables: &pt,
+                page_table_seq_slots: Some(&[0]),
+                num_seqs: 1,
+                page_table_stride: pt.len() as u32,
+                is_single_seq_prefill: true,
+                ple_embeds: Some(&ple_embeds),
+            };
+            let out = engine.forward_batch(&req)?;
+            pos += chunk.len() as u32;
+            if is_last {
+                next_tok = if sampler.is_greedy() {
+                    out.next_token_ids[0]
+                } else {
+                    sampler.sample(
+                        &engine.batch_logits(1)[..Q4_VOCAB_SIZE],
+                        &history[history.len().saturating_sub(64)..],
+                    )
+                };
+            }
+        }
+    }
+    let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let mut dec = tokenizer.stream_decoder();
+    let mut stdout = io::stdout();
+    let t_dec = Instant::now();
+    let mut gen_count = 0usize;
+
+    while gen_count < max_tokens && !tokenizer.is_eos(next_tok) {
+        gen_count += 1;
+        history.push(next_tok);
+        let piece = dec.push(next_tok)?;
+        if !piece.is_empty() {
+            stdout.write_all(piece.as_bytes())?;
+            stdout.flush()?;
+        }
+        if gen_count >= max_tokens || (pos as usize) + 1 >= (max_seq_len as usize) {
+            break;
+        }
+        ple.gather_token(next_tok, &mut ple_history, &mut ple_buf)?;
+        let step = engine.forward_token_paged(next_tok, pos, 0, Some(&ple_buf), &pt, true)?;
+        pos += 1;
+        next_tok = if sampler.is_greedy() {
+            step.next_token_id
+        } else {
+            sampler.sample(engine.logits(), &history[history.len().saturating_sub(64)..])
+        };
+    }
+
+    let tail = dec.flush()?;
+    if !tail.is_empty() {
+        stdout.write_all(tail.as_bytes())?;
+    }
+    println!();
+
+    let dec_s = t_dec.elapsed().as_secs_f64();
+    let dec_tps = if gen_count > 1 && dec_s > 0.0 {
+        ((gen_count - 1) as f64) / dec_s
+    } else {
+        0.0
+    };
+    eprintln!(
+        "[studio generate qwen4] load={:.2}s | prompt={} tok | gen={} tok | TTFT={:.1} ms | decode={:.1} tok/s",
+        timings.total_cold_load_ms / 1000.0,
+        prompt_ids.len(),
+        gen_count,
+        ttft_ms,
+        dec_tps
+    );
+    Ok(())
+}
+
+struct Qwen4HybridEngineAdapter {
+    engine: Qwen4Metal4Engine,
+    ple: loader::Qwen4PleGatherer,
+    histories: Vec<Qwen4PleTokenHistory>,
+    ple_scratch: Vec<f32>,
+    last_logits_from_batch: bool,
+    last_batch_logit_count: usize,
+}
+
+impl Qwen4HybridEngineAdapter {
+    fn new(engine: Qwen4Metal4Engine, ple: loader::Qwen4PleGatherer) -> Self {
+        let slots = engine.max_active_seqs() as usize;
+        let histories = (0..slots).map(|_| ple.new_history()).collect();
+        Self {
+            engine,
+            ple,
+            histories,
+            ple_scratch: vec![0.0f32; Q4_HIDDEN_DIM],
+            last_logits_from_batch: false,
+            last_batch_logit_count: 0,
+        }
+    }
+}
+
+impl HybridServingEngine for Qwen4HybridEngineAdapter {
+    fn max_seq_len(&self) -> u32 {
+        self.engine.max_seq_len()
+    }
+
+    fn num_kv_blocks(&self) -> usize {
+        (self.engine.max_seq_len() as usize) / Q4_KV_BLOCK_SIZE
+    }
+
+    fn max_batch_seqs(&self) -> usize {
+        self.engine.max_active_seqs() as usize
+    }
+
+    fn max_prefill_chunk(&self) -> usize {
+        Q4_MAX_BATCH_TOKENS
+    }
+
+    fn num_snapshot_slots(&self) -> usize {
+        self.engine.max_snapshot_slots() as usize
+    }
+
+    fn reset_seq_state(&mut self, seq_slot: u32) -> Result<()> {
+        let hist = self.histories.get_mut(seq_slot as usize).ok_or_else(|| {
+            anyhow::anyhow!("Qwen4 seq_slot {seq_slot} out of range")
+        })?;
+        hist.reset();
+        self.engine.reset_seq_state(seq_slot)?;
+        Ok(())
+    }
+
+    fn save_recurrent_snapshot(&mut self, seq_slot: u32, snapshot_slot: u32) -> Result<()> {
+        let prev = self
+            .histories
+            .get(seq_slot as usize)
+            .ok_or_else(|| anyhow::anyhow!("Qwen4 seq_slot {seq_slot} out of range"))?
+            .prev_tokens;
+        self.engine
+            .save_recurrent_snapshot(seq_slot, snapshot_slot, prev)?;
+        Ok(())
+    }
+
+    fn restore_recurrent_snapshot(&mut self, snapshot_slot: u32, seq_slot: u32) -> Result<()> {
+        let prev = self
+            .engine
+            .restore_recurrent_snapshot(snapshot_slot, seq_slot)?;
+        let hist = self.histories.get_mut(seq_slot as usize).ok_or_else(|| {
+            anyhow::anyhow!("Qwen4 seq_slot {seq_slot} out of range")
+        })?;
+        hist.prev_tokens = prev;
+        Ok(())
+    }
+
+    fn prefill_chunk_paged(
+        &mut self,
+        seq_slot: u32,
+        tokens: &[u32],
+        start_pos: u32,
+        page_table: &[u32],
+        compute_logits: bool,
+    ) -> Result<u32> {
+        let hist = self.histories.get_mut(seq_slot as usize).ok_or_else(|| {
+            anyhow::anyhow!("Qwen4 seq_slot {seq_slot} out of range")
+        })?;
+        let ple_embeds = self.ple.gather_batch(tokens, hist)?;
+        let positions: Vec<u32> = (start_pos..start_pos + tokens.len() as u32).collect();
+        let seq_ids = vec![seq_slot; tokens.len()];
+        let logit_idx = [(tokens.len() - 1) as u32];
+        let req = Q4BatchRequest {
+            token_ids: tokens,
+            positions: &positions,
+            seq_ids: &seq_ids,
+            logit_indices: if compute_logits { &logit_idx } else { &[] },
+            seq_page_tables: page_table,
+            page_table_seq_slots: Some(&[seq_slot]),
+            num_seqs: 1,
+            page_table_stride: page_table.len() as u32,
+            is_single_seq_prefill: true,
+            ple_embeds: Some(&ple_embeds),
+        };
+        let out = self.engine.forward_batch(&req)?;
+        self.last_logits_from_batch = true;
+        self.last_batch_logit_count = usize::from(compute_logits);
+        Ok(if compute_logits {
+            out.next_token_ids[0]
+        } else {
+            0
+        })
+    }
+
+    fn forward_token_paged(
+        &mut self,
+        seq_slot: u32,
+        token_id: u32,
+        pos: u32,
+        page_table: &[u32],
+        compute_logits: bool,
+    ) -> Result<u32> {
+        let hist = self.histories.get_mut(seq_slot as usize).ok_or_else(|| {
+            anyhow::anyhow!("Qwen4 seq_slot {seq_slot} out of range")
+        })?;
+        self.ple
+            .gather_token(token_id, hist, &mut self.ple_scratch)?;
+        let out = self.engine.forward_token_paged(
+            token_id,
+            pos,
+            seq_slot,
+            Some(&self.ple_scratch),
+            page_table,
+            compute_logits,
+        )?;
+        self.last_logits_from_batch = false;
+        self.last_batch_logit_count = usize::from(compute_logits);
+        Ok(out.next_token_id)
+    }
+
+    fn decode_batch_paged(
+        &mut self,
+        seq_slots: &[u32],
+        token_ids: &[u32],
+        positions: &[u32],
+        page_tables: &[&[u32]],
+    ) -> Result<Vec<u32>> {
+        let c = seq_slots.len();
+        let ple_embeds = self
+            .ple
+            .gather_multi_seq(seq_slots, token_ids, &mut self.histories)?;
+        let stride = page_tables.iter().map(|pt| pt.len()).max().unwrap_or(1);
+        let mut flat_pts = vec![0u32; c * stride];
+        for (i, pt) in page_tables.iter().enumerate() {
+            flat_pts[i * stride..i * stride + pt.len()].copy_from_slice(pt);
+        }
+        let logit_indices: Vec<u32> = (0..c as u32).collect();
+        let req = Q4BatchRequest {
+            token_ids,
+            positions,
+            seq_ids: seq_slots,
+            logit_indices: &logit_indices,
+            seq_page_tables: &flat_pts,
+            page_table_seq_slots: Some(seq_slots),
+            num_seqs: c as u32,
+            page_table_stride: stride as u32,
+            is_single_seq_prefill: false,
+            ple_embeds: Some(&ple_embeds),
+        };
+        let out = self.engine.forward_batch(&req)?;
+        self.last_logits_from_batch = true;
+        self.last_batch_logit_count = c;
+        Ok(out.next_token_ids[..c].to_vec())
+    }
+
+    fn batch_logits(&self, batch_idx: usize) -> &[f32] {
+        if !self.last_logits_from_batch {
+            debug_assert_eq!(batch_idx, 0);
+            self.engine.logits()
+        } else {
+            let all = self.engine.batch_logits(self.last_batch_logit_count);
+            &all[batch_idx * Q4_VOCAB_SIZE..(batch_idx + 1) * Q4_VOCAB_SIZE]
+        }
+    }
+}
+
+fn cmd_qwen4_serve(
+    model_name: &str,
+    host: &str,
+    port: u16,
+    max_seq_len: u32,
+    snapshot_slots: usize,
+) -> Result<()> {
+    if (max_seq_len as usize) < MIN_RUNNABLE_CONTEXT
+        || (max_seq_len as usize) > MAX_CONTEXT_SUPPORTED
+    {
+        bail!(
+            "--max-seq-len must be in {}..={} (got {})",
+            MIN_RUNNABLE_CONTEXT,
+            MAX_CONTEXT_SUPPORTED,
+            max_seq_len
+        );
+    }
+    if !(MIN_RECOMMENDED_SNAPSHOT_SLOTS..=MAX_RECOMMENDED_SNAPSHOT_SLOTS).contains(&snapshot_slots) {
+        bail!(
+            "--snapshot-slots for Qwen4 must be in {}..={} (got {})",
+            MIN_RECOMMENDED_SNAPSHOT_SLOTS,
+            MAX_RECOMMENDED_SNAPSHOT_SLOTS,
+            snapshot_slots
+        );
+    }
+
+    let device = require_metal4_apple9()?;
+    let cwd = env::current_dir()?;
+    let tok_root = cwd.clone();
+    let tok_model = model_name.to_string();
+    let tok_handle =
+        std::thread::spawn(move || ModelTokenizer::from_model_name(Path::new(&tok_root), &tok_model));
+
+    let (mut engine, ple, timings) = loader::load_qwen4_engine_for_model(
+        Path::new(&cwd),
+        model_name,
+        max_seq_len,
+        snapshot_slots as u32,
+    )?;
+    let tokenizer = Arc::new(
+        tok_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("tokenizer loader thread panicked"))??,
+    );
+    let snapshot = timings.resolved_snapshot.clone();
+
+    // Short GPU clock warmup before accepting live traffic, then reset slot 0 cleanly.
+    engine.reset_seq_state(0)?;
+    let mut warm_hist = ple.new_history();
+    let mut warm_ple = vec![0.0f32; Q4_HIDDEN_DIM];
+    for i in 0..4u32 {
+        ple.gather_token(100 + i, &mut warm_hist, &mut warm_ple)?;
+        let _ = engine.forward_token(100 + i, i, 0, Some(&warm_ple), true, false)?;
+    }
+    engine.reset_seq_state(0)?;
+
+    let num_blocks = (engine.max_seq_len() as usize) / Q4_KV_BLOCK_SIZE;
+    let adapter = Qwen4HybridEngineAdapter::new(engine, ple);
+    let scheduler = spawn_hybrid_scheduler(adapter, tokenizer.clone());
+    let addr: SocketAddr = format!("{host}:{port}").parse()?;
+
+    eprintln!(
+        "[studio serve] {} ({}, {}) Qwen4 Metal 4 engine ready in {:.2}s (pack={:.0} ms | arena={:.2} GiB | working set: {:.2} GiB)",
+        device.device_name,
+        device.hw_model,
+        device.architecture_name,
+        timings.total_cold_load_ms / 1000.0,
+        timings.parallel_pack_ms,
+        timings.arena_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        device.recommended_max_working_set_gib
+    );
+    eprintln!(
+        "[studio serve] Model: {} (snapshot {snapshot}) | KV: strict 16-bit bfloat16 ({num_blocks} x 16-tok blocks = {max_seq_len} ctx) | Hybrid recurrent snapshots: {snapshot_slots} slots",
+        tokenizer.model_name()
+    );
+    eprintln!("[studio serve] Speculative decoding: disabled (Qwen4 hybrid DeltaNet + QSA v1)");
     eprintln!(
         "[studio serve] Listening on http://{addr}  (GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions)"
     );
