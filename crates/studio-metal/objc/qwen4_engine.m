@@ -337,6 +337,7 @@ typedef struct {
 @property (nonatomic, strong) id<MTLComputePipelineState> psoFullAttnSplitKv;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoFullAttnReduce;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchPrefillFullDense;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoBatchPrefillFullSparseSgmm;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoIdxUpdateC1;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchIdxPrepRaw;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchIdxPool;
@@ -801,9 +802,9 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
             }
         }
 
-        // Compile all 52 Qwen4 PSOs in parallel using plain newComputePipelineStateWithFunction (Rule #5!)
-        static const NSUInteger kNumPsos = 52;
-        static NSString * const kPsoNames[52] = {
+        // Compile all 53 Qwen4 PSOs in parallel using plain newComputePipelineStateWithFunction (Rule #5!)
+        static const NSUInteger kNumPsos = 53;
+        static NSString * const kPsoNames[53] = {
             @"q4_embed_tile4_q4",
             @"q4_batch_embed_tile4_q4",
             @"q4_hc_norm_down_c1",
@@ -825,6 +826,7 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
             @"q4_full_attn_decode_splitkv",
             @"q4_full_attn_decode_reduce",
             @"q4_batch_prefill_full_attn_dense",
+            @"q4_batch_prefill_full_attn_sparse_sgmm",
             @"q4_indexer_update_c1",
             @"q4_batch_indexer_prep_and_raw_append",
             @"q4_batch_indexer_pool_blocks",
@@ -857,7 +859,7 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
             @"q4_zero_f32_buf",
             @"q4_copy_f32_buf",
         };
-        void *raw_psos[52] = { NULL };
+        void *raw_psos[53] = { NULL };
         void **p_raw = raw_psos;
         __block NSString *first_pso_err = nil;
         dispatch_apply(kNumPsos, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
@@ -1079,6 +1081,7 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
         h.psoFullAttnSplitKv = psos[pi++];
         h.psoFullAttnReduce = psos[pi++];
         h.psoBatchPrefillFullDense = psos[pi++];
+        h.psoBatchPrefillFullSparseSgmm = psos[pi++];
         h.psoIdxUpdateC1 = psos[pi++];
         h.psoBatchIdxPrepRaw = psos[pi++];
         h.psoBatchIdxPool = psos[pi++];
@@ -2510,9 +2513,27 @@ static int run_q4_batch_impl(
                 [enc setArgumentTable:h.argTable];
                 [enc dispatchThreadgroups:MTLSizeMake(2, (B + 3u) / 4u, 2) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 q4_barrier(enc);
+            } else if (B >= 64u) {
+                // BF16-MMA / FP32-Acc GQA sparse/long prefill FlashAttention (6.59 KiB SRAM, 16 KV/iter!)
+                Q4FullAttnParams ap = { fi, h.maxSeqLen, B, desc->page_table_stride, 1u, 1u, Q4_INDEXER_TOP_BLOCKS };
+                uint64_t ap_a = q4_push_uniform(u_ptr, u_gpu, &u_cur, &ap, sizeof(ap));
+                [enc setComputePipelineState:h.psoBatchPrefillFullSparseSgmm];
+                [h.argTable setAddress:h.batchFullQRotBuf.gpuAddress atIndex:0];
+                [h.argTable setAddress:h.batchQkvBuf.gpuAddress atIndex:1];
+                [h.argTable setAddress:h.batchPosBuf.gpuAddress atIndex:2];
+                [h.argTable setAddress:h.batchSeqIdsBuf.gpuAddress atIndex:3];
+                [h.argTable setAddress:h.batchPageTablesBuf.gpuAddress atIndex:4];
+                [h.argTable setAddress:h.batchIdxSelBlksBuf.gpuAddress atIndex:5];
+                [h.argTable setAddress:h.kCacheBuf.gpuAddress atIndex:6];
+                [h.argTable setAddress:h.vCacheBuf.gpuAddress atIndex:7];
+                [h.argTable setAddress:h.batchAttnOutBuf.gpuAddress atIndex:8];
+                [h.argTable setAddress:ap_a atIndex:9];
+                [enc setArgumentTable:h.argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(2, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                q4_barrier(enc);
             } else {
-                // Sparse prefill (num_splits=1) or multi-seq decode (num_splits<=30, Rule #7)
-                uint32_t nsp = (B <= Q4_MAX_BATCH_SEQS) ? decode_splits : 1u;
+                // Multi-seq decode (num_splits<=30, Rule #7, zero SRAM!)
+                uint32_t nsp = decode_splits;
                 Q4FullAttnParams ap = { fi, h.maxSeqLen, B, desc->page_table_stride, nsp, 1u, Q4_INDEXER_TOP_BLOCKS };
                 uint64_t ap_a = q4_push_uniform(u_ptr, u_gpu, &u_cur, &ap, sizeof(ap));
                 [enc setComputePipelineState:h.psoFullAttnSplitKv];
