@@ -1,0 +1,36 @@
+{
+  "schema_version": 2,
+  "timestamp": "20261211-075409",
+  "timestamp_unix": 1797000876,
+  "mode": "qwen3-metal4-real-cycle",
+  "is_real_model": false,
+  "context_length": null,
+  "kv_precision": "NOT VALIDATED",
+  "deadline_seconds": 300,
+  "elapsed_seconds": 27,
+  "timed_out": false,
+  "exit_code": 101,
+  "failure": "cargo test --release failed (rc=101)",
+  "hardware": {
+    "hardware_contract": "Metal 4+ & Apple GPU Family 9+ & working-set fit",
+    "observed_model": "unknown",
+    "iogpu_wired_limit_mb": "unknown"
+  },
+  "revision": {
+    "git_sha": "8cadb121bc53aab975ee44082df7c50eed8d8fb6",
+    "git_short_sha": "8cadb12",
+    "git_dirty": true,
+    "model_symlink": "models/qwen3-coder-30b-a3b-4bit",
+    "model_snapshot": "604160511eb5f82a34195958438deb4a3005153e"
+  },
+  "stages": {
+    "build": "pass",
+    "unit_tests": "fail",
+    "metal4_probe": "pending",
+    "golden_parity": "pending",
+    "real_decode_bench": "pending"
+  },
+  "metal4_probe": null,
+  "golden_parity": null,
+  "real_decode_bench": null
+}

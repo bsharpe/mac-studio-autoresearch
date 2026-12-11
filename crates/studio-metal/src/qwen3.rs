@@ -439,6 +439,7 @@ pub struct Qwen3Metal4Engine {
     // Keep weight arena alive for the full lifetime of the engine.
     _arena: WeightArena,
     max_seq_len: u32,
+    scratch_flat_pt: Vec<u32>,
 }
 
 // Safety: Qwen3Metal4Engine owns its Metal 4 queue/buffers exclusively and is moved to one scheduler thread.
@@ -494,6 +495,7 @@ impl Qwen3Metal4Engine {
             raw,
             _arena: arena,
             max_seq_len,
+            scratch_flat_pt: Vec::new(),
         })
     }
 
@@ -539,6 +541,7 @@ impl Qwen3Metal4Engine {
                 raw,
                 _arena: arena,
                 max_seq_len,
+                scratch_flat_pt: Vec::new(),
             },
             gpu_pack_ms,
             engine_init_ms,
@@ -953,13 +956,14 @@ impl Qwen3Metal4Engine {
             ));
         }
         let stride = page_tables.iter().map(|pt| pt.len()).max().unwrap_or(1).max(1);
-        let mut flat_pt = vec![0u32; c * stride];
-        let mut seq_ids = Vec::with_capacity(c);
-        let mut logit_indices = Vec::with_capacity(c);
+        self.scratch_flat_pt.clear();
+        self.scratch_flat_pt.resize(c * stride, 0);
+        let mut seq_ids = [0u32; Q3_MAX_BATCH_SEQS];
+        let mut logit_indices = [0u32; Q3_MAX_BATCH_SEQS];
         for (i, pt) in page_tables.iter().enumerate() {
-            flat_pt[i * stride..i * stride + pt.len()].copy_from_slice(pt);
-            seq_ids.push(i as u32);
-            logit_indices.push(i as u32);
+            self.scratch_flat_pt[i * stride..i * stride + pt.len()].copy_from_slice(pt);
+            seq_ids[i] = i as u32;
+            logit_indices[i] = i as u32;
         }
         let desc = Q3BatchDescRaw {
             batch_size: c as u32,
@@ -970,7 +974,7 @@ impl Qwen3Metal4Engine {
             positions: positions.as_ptr(),
             seq_ids: seq_ids.as_ptr(),
             logit_indices: logit_indices.as_ptr(),
-            seq_page_tables: flat_pt.as_ptr(),
+            seq_page_tables: self.scratch_flat_pt.as_ptr(),
             page_table_stride: stride as u32,
         };
         let mut out = Q3BatchOutput::default();
@@ -1012,11 +1016,12 @@ impl Qwen3Metal4Engine {
             ));
         }
         let stride = page_tables.iter().map(|pt| pt.len()).max().unwrap_or(1).max(1);
-        let mut flat_pt = vec![0u32; c * stride];
+        self.scratch_flat_pt.clear();
+        self.scratch_flat_pt.resize(c * stride, 0);
         let mut seq_ids = [0u32; Q3_MAX_BATCH_SEQS];
         let mut logit_indices = [0u32; Q3_MAX_BATCH_SEQS];
         for (i, pt) in page_tables.iter().enumerate() {
-            flat_pt[i * stride..i * stride + pt.len()].copy_from_slice(pt);
+            self.scratch_flat_pt[i * stride..i * stride + pt.len()].copy_from_slice(pt);
             seq_ids[i] = i as u32;
             logit_indices[i] = i as u32;
         }
@@ -1033,7 +1038,7 @@ impl Qwen3Metal4Engine {
             positions: positions.as_ptr(),
             seq_ids: seq_ids.as_ptr(),
             logit_indices: logit_indices.as_ptr(),
-            seq_page_tables: flat_pt.as_ptr(),
+            seq_page_tables: self.scratch_flat_pt.as_ptr(),
             page_table_stride: stride as u32,
         };
         let mut ev = 0u64;

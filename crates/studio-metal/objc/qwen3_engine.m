@@ -223,12 +223,10 @@ typedef struct {
 @property (nonatomic, strong) id<MTLComputePipelineState> psoFusedRmsQkv;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoOProj;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoGemvQ4;
-@property (nonatomic, strong) id<MTLComputePipelineState> psoQkRopeKv;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoGqaAttn;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoGqaSplitKv;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoGqaSplitKvReduce;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoRouterGemv;
-@property (nonatomic, strong) id<MTLComputePipelineState> psoRouterQ8;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoMoeGateUp;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoMoeDown;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoArgmaxStage1;
@@ -242,13 +240,11 @@ typedef struct {
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchEmbed;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchRmsNorm;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchFinalRmsNorm;
-@property (nonatomic, strong) id<MTLComputePipelineState> psoBatchGemmQ4;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchGemmQ4Sgmm;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoBatchGemmQ4SgmmN64;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchGemmQ4SgmmM8;
-@property (nonatomic, strong) id<MTLComputePipelineState> psoBatchGemmQ4SgmmM8N16;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchGemmQ4SgmmM8N8Sk4;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchQkRopeKv;
-@property (nonatomic, strong) id<MTLComputePipelineState> psoBatchPrefillAttn;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchPrefillAttnSgmm;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchDecodeSplitKv;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchDecodeReduce;
@@ -265,6 +261,7 @@ typedef struct {
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchMoeDownSgmm;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchMoeDownSgmmM32;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchMoeReduce;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoBatchMoeReduceRmsNorm;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchArgmaxStage1;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchArgmax;
 
@@ -1051,19 +1048,17 @@ static StudioQwen3Engine *create_engine_impl(
         h.batchArgmaxOutBuf1 = b_aout_buf1;
         h.library = lib;
 
-        // Build all 47 compute pipeline states in parallel across M4 Max CPU cores.
-        static NSString * const kPsoNames[47] = {
+        // Build all 44 compute pipeline states in parallel across M4 Max CPU cores.
+        static NSString * const kPsoNames[44] = {
             @"q3_embed_q4",
             @"q3_rmsnorm_f32_bf16",
             @"q3_fused_rms_qkv_q4",
             @"q3_oproj_q4_add_residual",
             @"q3_gemv_q4_k2048_4096",
-            @"q3_qk_norm_rope_kv_append",
             @"q3_gqa_decode_attn",
             @"q3_gqa_decode_splitkv",
             @"q3_gqa_decode_splitkv_reduce",
             @"q3_moe_router_q8_gemv",
-            @"q3_moe_router_q8_topk8",
             @"q3_moe_gate_up_swiglu_q4",
             @"q3_moe_down_weighted_add_q4",
             @"q3_argmax_stage1",
@@ -1075,13 +1070,10 @@ static StudioQwen3Engine *create_engine_impl(
             @"q3_batch_embed_q4",
             @"q3_batch_rmsnorm_f32_bf16",
             @"q3_batch_final_rmsnorm_indexed",
-            @"q3_batch_gemm_q4",
             @"q3_batch_gemm_q4_sgmm",
             @"q3_batch_gemm_q4_sgmm_m8",
-            @"q3_batch_gemm_q4_sgmm_m8_n16",
             @"q3_batch_gemm_q4_sgmm_m8_n8_sk4",
             @"q3_batch_qk_rope_kv_append",
-            @"q3_batch_prefill_gqa_attn",
             @"q3_batch_prefill_gqa_sgmm",
             @"q3_batch_decode_gqa_splitkv",
             @"q3_batch_decode_gqa_reduce",
@@ -1100,12 +1092,14 @@ static StudioQwen3Engine *create_engine_impl(
             @"q3_batch_moe_reduce",
             @"q3_batch_argmax_stage1",
             @"q3_batch_argmax_f32",
+            @"q3_batch_moe_reduce_rmsnorm",
+            @"q3_batch_gemm_q4_sgmm_n64",
         };
-        void *raw_psos[47] = { NULL };
-        void *raw_errs[47] = { NULL };
+        void *raw_psos[44] = { NULL };
+        void *raw_errs[44] = { NULL };
         void **p_psos = raw_psos;
         void **p_errs = raw_errs;
-        dispatch_apply(47, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        dispatch_apply(44, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
             @autoreleasepool {
                 NSString *name = kPsoNames[i];
                 id<MTLFunction> fn = [lib newFunctionWithName:name];
@@ -1125,9 +1119,9 @@ static StudioQwen3Engine *create_engine_impl(
             }
         });
 
-        id<MTLComputePipelineState> psos[47];
+        id<MTLComputePipelineState> psos[44];
         NSString *first_err = nil;
-        for (size_t i = 0; i < 47; ++i) {
+        for (size_t i = 0; i < 44; ++i) {
             if (raw_psos[i]) {
                 psos[i] = (__bridge_transfer id<MTLComputePipelineState>)raw_psos[i];
             } else {
@@ -1148,48 +1142,45 @@ static StudioQwen3Engine *create_engine_impl(
         h.psoFusedRmsQkv = psos[2];
         h.psoOProj = psos[3];
         h.psoGemvQ4 = psos[4];
-        h.psoQkRopeKv = psos[5];
-        h.psoGqaAttn = psos[6];
-        h.psoGqaSplitKv = psos[7];
-        h.psoGqaSplitKvReduce = psos[8];
-        h.psoRouterGemv = psos[9];
-        h.psoRouterQ8 = psos[10];
-        h.psoMoeGateUp = psos[11];
-        h.psoMoeDown = psos[12];
-        h.psoArgmaxStage1 = psos[13];
-        h.psoArgmax = psos[14];
-        h.psoSampleRepPenalty = psos[15];
-        h.psoSampleCollectCands = psos[16];
-        h.psoSampleSelectToken = psos[17];
-        h.psoCopyTrace = psos[18];
-        h.psoBatchEmbed = psos[19];
-        h.psoBatchRmsNorm = psos[20];
-        h.psoBatchFinalRmsNorm = psos[21];
-        h.psoBatchGemmQ4 = psos[22];
-        h.psoBatchGemmQ4Sgmm = psos[23];
-        h.psoBatchGemmQ4SgmmM8 = psos[24];
-        h.psoBatchGemmQ4SgmmM8N16 = psos[25];
-        h.psoBatchGemmQ4SgmmM8N8Sk4 = psos[26];
-        h.psoBatchQkRopeKv = psos[27];
-        h.psoBatchPrefillAttn = psos[28];
-        h.psoBatchPrefillAttnSgmm = psos[29];
-        h.psoBatchDecodeSplitKv = psos[30];
-        h.psoBatchDecodeReduce = psos[31];
-        h.psoBatchRouterQ8 = psos[32];
-        h.psoBatchFusedRmsRouterQ8 = psos[33];
-        h.psoBatchRouterQ8Sgmm = psos[34];
-        h.psoBatchRouterTopk8 = psos[35];
-        h.psoBatchRouteBucket = psos[36];
-        h.psoBatchTopk8AndBucket = psos[37];
-        h.psoBatchMoeGateUp = psos[38];
-        h.psoBatchMoeGateUpSgmm = psos[39];
-        h.psoBatchMoeGateUpSgmmM32 = psos[40];
-        h.psoBatchMoeDown = psos[41];
-        h.psoBatchMoeDownSgmm = psos[42];
-        h.psoBatchMoeDownSgmmM32 = psos[43];
-        h.psoBatchMoeReduce = psos[44];
-        h.psoBatchArgmaxStage1 = psos[45];
-        h.psoBatchArgmax = psos[46];
+        h.psoGqaAttn = psos[5];
+        h.psoGqaSplitKv = psos[6];
+        h.psoGqaSplitKvReduce = psos[7];
+        h.psoRouterGemv = psos[8];
+        h.psoMoeGateUp = psos[9];
+        h.psoMoeDown = psos[10];
+        h.psoArgmaxStage1 = psos[11];
+        h.psoArgmax = psos[12];
+        h.psoSampleRepPenalty = psos[13];
+        h.psoSampleCollectCands = psos[14];
+        h.psoSampleSelectToken = psos[15];
+        h.psoCopyTrace = psos[16];
+        h.psoBatchEmbed = psos[17];
+        h.psoBatchRmsNorm = psos[18];
+        h.psoBatchFinalRmsNorm = psos[19];
+        h.psoBatchGemmQ4Sgmm = psos[20];
+        h.psoBatchGemmQ4SgmmM8 = psos[21];
+        h.psoBatchGemmQ4SgmmM8N8Sk4 = psos[22];
+        h.psoBatchQkRopeKv = psos[23];
+        h.psoBatchPrefillAttnSgmm = psos[24];
+        h.psoBatchDecodeSplitKv = psos[25];
+        h.psoBatchDecodeReduce = psos[26];
+        h.psoBatchRouterQ8 = psos[27];
+        h.psoBatchFusedRmsRouterQ8 = psos[28];
+        h.psoBatchRouterQ8Sgmm = psos[29];
+        h.psoBatchRouterTopk8 = psos[30];
+        h.psoBatchRouteBucket = psos[31];
+        h.psoBatchTopk8AndBucket = psos[32];
+        h.psoBatchMoeGateUp = psos[33];
+        h.psoBatchMoeGateUpSgmm = psos[34];
+        h.psoBatchMoeGateUpSgmmM32 = psos[35];
+        h.psoBatchMoeDown = psos[36];
+        h.psoBatchMoeDownSgmm = psos[37];
+        h.psoBatchMoeDownSgmmM32 = psos[38];
+        h.psoBatchMoeReduce = psos[39];
+        h.psoBatchArgmaxStage1 = psos[40];
+        h.psoBatchArgmax = psos[41];
+        h.psoBatchMoeReduceRmsNorm = psos[42];
+        h.psoBatchGemmQ4SgmmN64 = psos[43];
 
         h.addrs = *addrs;
         h.maxSeqLen = max_seq_len;
@@ -1349,12 +1340,12 @@ static NSUInteger encode_forward_into_slot(
     // Precompute RoPE (cos, sin) matching mlx-lm float32 inv_freq ONCE on CPU
     float rope_cs[128];
     float pos_f = (float)pos;
-    float log2_theta = log2f(h.ropeTheta);
+    const float *inv_f = (const float *)h.ropeInvFreqBuf.contents;
     for (uint32_t i = 0; i < 64u; ++i) {
-        float inv_freq = exp2f((-2.0f * (float)i * (1.0f / 128.0f)) * log2_theta);
-        float angle = pos_f * inv_freq;
-        rope_cs[i * 2u + 0u] = cosf(angle);
-        rope_cs[i * 2u + 1u] = sinf(angle);
+        float s, c;
+        __sincosf(pos_f * inv_f[i], &s, &c);
+        rope_cs[i * 2u + 0u] = c;
+        rope_cs[i * 2u + 1u] = s;
     }
     uint64_t rope_cs_addr = push_uniform(u_ptr, u_gpu, &u_cur, rope_cs, sizeof(rope_cs));
 
@@ -2143,6 +2134,7 @@ static NSUInteger encode_batch_into_slot(
     uint32_t max_moe_tiles32 = 128u + (B * 8u) / 32u;
     if (max_moe_tiles32 > B * 8u) max_moe_tiles32 = B * 8u;
     bool use_sgmm_linear = (B > 8u);
+    bool use_sgmm_linear_n64 = (B >= 256u);
     bool use_sgmm_moe = (B >= 16u);
     bool use_sgmm_moe_m32 = (B >= 128u);
     uint32_t num_splits = (max_pos + 128u) / 128u;
@@ -2222,19 +2214,30 @@ static NSUInteger encode_batch_into_slot(
         for (uint32_t l = 0; l < Q3_NUM_LAYERS; ++l) {
             const Q3LayerAddrs *L = &addrs.layers[l];
 
-            // 2a. Input RMSNorm (vectorized 1-barrier 128 threads)
-            [enc setComputePipelineState:h.psoBatchRmsNorm];
-            [h.argTable setAddress:bh_addr atIndex:0];
-            [h.argTable setAddress:L->input_layernorm atIndex:1];
-            [h.argTable setAddress:bhn_addr atIndex:2];
-            [h.argTable setAddress:rms_p_addr atIndex:3];
-            [enc setArgumentTable:h.argTable];
-            [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            barrier_dispatch(enc);
+            // 2a. Input RMSNorm (vectorized 1-barrier 128 threads; l > 0 fused into prev layer's moe_reduce_rmsnorm)
+            if (l == 0u) {
+                [enc setComputePipelineState:h.psoBatchRmsNorm];
+                [h.argTable setAddress:bh_addr atIndex:0];
+                [h.argTable setAddress:L->input_layernorm atIndex:1];
+                [h.argTable setAddress:bhn_addr atIndex:2];
+                [h.argTable setAddress:rms_p_addr atIndex:3];
+                [enc setArgumentTable:h.argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                barrier_dispatch(enc);
+            }
             PROF_TS();
 
-            // 2b. Batched QKV 4-bit GEMM [5120, 2048] (SGMM M=32 for B>8, ZERO-K-barrier Split-K=4 M=8 N=8 for B<=8!)
-            if (use_sgmm_linear) {
+            // 2b. Batched QKV 4-bit GEMM [5120, 2048] (SGMM M=32 N=64 for B>=256, N=32 for B>8, ZERO-K-barrier Split-K=4 M=8 N=8 for B<=8!)
+            if (use_sgmm_linear_n64) {
+                [enc setComputePipelineState:h.psoBatchGemmQ4SgmmN64];
+                [h.argTable setAddress:L->q_proj.weight atIndex:0];
+                [h.argTable setAddress:L->q_proj.scales atIndex:1];
+                [h.argTable setAddress:bhn_addr atIndex:2];
+                [h.argTable setAddress:bqkv_addr atIndex:3];
+                [h.argTable setAddress:qkv_gemm_p_addr atIndex:4];
+                [enc setArgumentTable:h.argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(5120u / 64u, b_tiles32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (use_sgmm_linear) {
                 [enc setComputePipelineState:h.psoBatchGemmQ4Sgmm];
                 [h.argTable setAddress:L->q_proj.weight atIndex:0];
                 [h.argTable setAddress:L->q_proj.scales atIndex:1];
@@ -2334,7 +2337,7 @@ static NSUInteger encode_batch_into_slot(
                 [h.argTable setAddress:h.batchSplitOBuf.gpuAddress atIndex:8];
                 [h.argTable setAddress:attn_p_addr atIndex:9];
                 [enc setArgumentTable:h.argTable];
-                [enc dispatchThreadgroups:MTLSizeMake(4, num_splits, b_tiles4) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(4, b_tiles4, num_splits) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 barrier_dispatch(enc);
 
                 [enc setComputePipelineState:h.psoBatchDecodeReduce];
@@ -2349,8 +2352,17 @@ static NSUInteger encode_batch_into_slot(
             }
             PROF_TS();
 
-            // 2e. Batched o_proj + residual add (SGMM M=32 for B>8, ZERO-K-barrier Split-K=4 M=8 N=8 for B<=8!)
-            if (use_sgmm_linear) {
+            // 2e. Batched o_proj + residual add (SGMM M=32 N=64 for B>=256, N=32 for B>8, ZERO-K-barrier Split-K=4 M=8 N=8 for B<=8!)
+            if (use_sgmm_linear_n64) {
+                [enc setComputePipelineState:h.psoBatchGemmQ4SgmmN64];
+                [h.argTable setAddress:L->o_proj.weight atIndex:0];
+                [h.argTable setAddress:L->o_proj.scales atIndex:1];
+                [h.argTable setAddress:battn_addr atIndex:2];
+                [h.argTable setAddress:bh_addr atIndex:3];
+                [h.argTable setAddress:o_gemm_p_addr atIndex:4];
+                [enc setArgumentTable:h.argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(2048u / 64u, b_tiles32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (use_sgmm_linear) {
                 [enc setComputePipelineState:h.psoBatchGemmQ4Sgmm];
                 [h.argTable setAddress:L->o_proj.weight atIndex:0];
                 [h.argTable setAddress:L->o_proj.scales atIndex:1];
@@ -2549,11 +2561,22 @@ static NSUInteger encode_batch_into_slot(
             }
             barrier_dispatch(enc);
 
-            [enc setComputePipelineState:h.psoBatchMoeReduce];
-            [h.argTable setAddress:h.batchMoeOutBuf.gpuAddress atIndex:0];
-            [h.argTable setAddress:bh_addr atIndex:1];
-            [enc setArgumentTable:h.argTable];
-            [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (l + 1u < Q3_NUM_LAYERS) {
+                [enc setComputePipelineState:h.psoBatchMoeReduceRmsNorm];
+                [h.argTable setAddress:h.batchMoeOutBuf.gpuAddress atIndex:0];
+                [h.argTable setAddress:bh_addr atIndex:1];
+                [h.argTable setAddress:addrs.layers[l + 1u].input_layernorm atIndex:2];
+                [h.argTable setAddress:bhn_addr atIndex:3];
+                [h.argTable setAddress:rms_p_addr atIndex:4];
+                [enc setArgumentTable:h.argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                [enc setComputePipelineState:h.psoBatchMoeReduce];
+                [h.argTable setAddress:h.batchMoeOutBuf.gpuAddress atIndex:0];
+                [h.argTable setAddress:bh_addr atIndex:1];
+                [enc setArgumentTable:h.argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
             barrier_dispatch(enc);
             PROF_TS();
         }

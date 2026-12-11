@@ -226,6 +226,15 @@ impl PrefixKvManager {
                 }
             }
         }
+        // A warm block can enter the lazy queue on every release, even when
+        // allocations come entirely from the free list. Keep one live stamp
+        // per idle block and retain their leaf-first eviction order.
+        if self.lru_queue.len() > self.blocks.len().saturating_mul(2) {
+            self.lru_queue.retain(|&(id, stamp)| {
+                let block = &self.blocks[id as usize];
+                block.ref_count == 0 && block.lru_stamp == stamp
+            });
+        }
     }
 }
 
@@ -288,6 +297,26 @@ mod tests {
         assert_eq!(cached_c, 16);
         assert_eq!(matched_c, vec![alloc[0]]);
         mgr.release_blocks(&matched_c);
+    }
+
+    #[test]
+    fn repeated_prefix_reuse_bounds_eviction_metadata() {
+        let mut manager = PrefixKvManager::new(4);
+        let blocks = manager.allocate_blocks(2).unwrap();
+        let tokens: Vec<u32> = (0..33).collect();
+        let mut hash = 0;
+        for (&block, chunk) in blocks.iter().zip(tokens.chunks_exact(16)) {
+            hash = manager.register_full_block(block, hash, chunk.try_into().unwrap());
+        }
+        manager.release_blocks(&blocks);
+        for _ in 0..100 {
+            let (matched, _, _) = manager.match_prefix(&tokens);
+            assert_eq!(matched, blocks);
+            manager.release_blocks(&matched);
+            assert!(manager.lru_queue.len() <= manager.total_blocks() * 2);
+        }
+        let reused = manager.allocate_blocks(3).unwrap();
+        assert_eq!(reused[2], blocks[1]);
     }
 
     #[test]

@@ -31,6 +31,7 @@ pub struct LoadTimings {
     pub engine_init_ms: f64,
     pub total_cold_load_ms: f64,
     pub arena_bytes: usize,
+    pub resolved_snapshot: String,
 }
 
 pub fn load_qwen3_engine(
@@ -40,6 +41,7 @@ pub fn load_qwen3_engine(
     let t_total = Instant::now();
     let ckpt = Qwen3MappedCheckpoint::open_from_repo_root(repo_root)
         .context("failed to open Qwen3 checkpoint")?;
+    let resolved_snapshot = ckpt.inspection().resolved_snapshot;
     let mmap_ms = ckpt.mmap_load_ms;
 
     // 1. Index all 1,351 tensor locations across the 4 mmap'd shards.
@@ -375,6 +377,7 @@ pub fn load_qwen3_engine(
         engine_init_ms,
         total_cold_load_ms: t_total.elapsed().as_secs_f64() * 1000.0,
         arena_bytes: total_bytes,
+        resolved_snapshot,
     };
 
     Ok((engine, timings))

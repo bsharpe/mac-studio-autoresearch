@@ -1,0 +1,77 @@
+{
+  "schema_version": 2,
+  "timestamp": "20261202-132023",
+  "timestamp_unix": 1796242832,
+  "mode": "qwen3-metal4-real-cycle",
+  "is_real_model": false,
+  "context_length": null,
+  "kv_precision": "NOT VALIDATED",
+  "deadline_seconds": 300,
+  "elapsed_seconds": 9,
+  "timed_out": false,
+  "exit_code": 1,
+  "failure": "studio parity failed (rc=1)",
+  "hardware": {
+    "expected_model": "Mac16,9",
+    "observed_model": "Mac16,9",
+    "iogpu_wired_limit_mb": "0"
+  },
+  "revision": {
+    "git_sha": "f8b14f3cc500125a65201ffc4aaab882b7dbd72c",
+    "git_short_sha": "f8b14f3",
+    "git_dirty": true,
+    "model_symlink": "models/qwen3-coder-30b-a3b-4bit",
+    "model_snapshot": "604160511eb5f82a34195958438deb4a3005153e"
+  },
+  "stages": {
+    "build": "pass",
+    "unit_tests": "pass",
+    "metal4_probe": "pass",
+    "golden_parity": "fail",
+    "real_decode_bench": "pending"
+  },
+  "metal4_probe": {
+    "device": {
+      "hw_model": "Mac16,9",
+      "device_name": "Apple M4 Max",
+      "architecture_name": "applegpu_g16s",
+      "recommended_max_working_set_bytes": 55662788608,
+      "recommended_max_working_set_gib": 51.84001159667969,
+      "max_buffer_length_bytes": 41747087360,
+      "current_allocated_bytes": 491520,
+      "has_unified_memory": true,
+      "supports_metal4": true
+    },
+    "vec_add": {
+      "count": 1048576,
+      "gpu_feedback_ms": 0.03662500239443034,
+      "host_wall_ms": 3.561999998986721,
+      "counter_start_ticks": 1519220365000,
+      "counter_end_ticks": 1519220365878,
+      "counter_delta_ticks": 878,
+      "max_abs_error": 0.0,
+      "passed": true
+    },
+    "dequant4_gemv_4096x2048": {
+      "out_rows": 4096,
+      "in_cols": 2048,
+      "max_abs_error": 0.0000012718586219762074,
+      "gpu_feedback_ms": 0.02575000689830631,
+      "host_wall_ms": 0.6120000034570694,
+      "counter_delta_ticks": 618,
+      "effective_gbps": 184.2006496826212,
+      "passed": true
+    },
+    "bandwidth_256mib": {
+      "buffer_bytes": 268435456,
+      "iters": 8,
+      "gpu_feedback_ms": 4.838750006456394,
+      "host_wall_ms": 5.022999994456768,
+      "counter_delta_ticks": 102501,
+      "bandwidth_gbps": 499.28578677890243,
+      "pct_of_peak_546gbps": 91.44428329283927
+    }
+  },
+  "golden_parity": null,
+  "real_decode_bench": null
+}

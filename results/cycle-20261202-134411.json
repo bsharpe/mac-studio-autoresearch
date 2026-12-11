@@ -1,0 +1,36 @@
+{
+  "schema_version": 2,
+  "timestamp": "20261202-134411",
+  "timestamp_unix": 1796244252,
+  "mode": "qwen3-metal4-real-cycle",
+  "is_real_model": false,
+  "context_length": null,
+  "kv_precision": "NOT VALIDATED",
+  "deadline_seconds": 300,
+  "elapsed_seconds": 1,
+  "timed_out": false,
+  "exit_code": 101,
+  "failure": "cargo build --release failed (rc=101)",
+  "hardware": {
+    "expected_model": "Mac16,9",
+    "observed_model": "Mac16,9",
+    "iogpu_wired_limit_mb": "0"
+  },
+  "revision": {
+    "git_sha": "34be1ebfbf7587b272490ef29c5b09a839ffcbaf",
+    "git_short_sha": "34be1eb",
+    "git_dirty": true,
+    "model_symlink": "models/qwen3-coder-30b-a3b-4bit",
+    "model_snapshot": "604160511eb5f82a34195958438deb4a3005153e"
+  },
+  "stages": {
+    "build": "fail",
+    "unit_tests": "pending",
+    "metal4_probe": "pending",
+    "golden_parity": "pending",
+    "real_decode_bench": "pending"
+  },
+  "metal4_probe": null,
+  "golden_parity": null,
+  "real_decode_bench": null
+}

@@ -393,6 +393,24 @@ fn cmd_profile_batch() -> Result<()> {
     let p_c4 = engine.profile_batch_decode(&[100, 200, 300, 400], &[4096, 4097, 4098, 4099], &pt_refs)?;
     // 5. Profile C=1 decode @ pos=32768 (Split-KV GQA!)
     let p_c1_32k = engine.profile_token(500, 32768)?;
+    // 6. Unprofiled (2-timestamp) batched decode @ 4k: the real step cost without per-stage counter overhead.
+    let mut unprofiled = Vec::new();
+    for (c, base_pos) in [(2usize, 4096u32), (4, 4096), (8, 4096), (4, 32768), (8, 32768)] {
+        let toks: Vec<u32> = (0..c as u32).map(|i| 100 + 100 * i).collect();
+        let poss: Vec<u32> = (0..c as u32).map(|i| base_pos + i).collect();
+        let refs: Vec<&[u32]> = vec![&pt[..(base_pos as usize / 16) + 44]; c];
+        let mut gpu = Vec::new();
+        let mut next_ids = Vec::new();
+        for _ in 0..24 {
+            let out = engine.decode_batch_paged(&toks, &poss, &refs)?;
+            gpu.push(out.gpu_ms);
+            next_ids = out.next_token_ids[..c].to_vec();
+        }
+        gpu.sort_by(|a, b| a.total_cmp(b));
+        unprofiled.push((c, base_pos, gpu[gpu.len() / 2], gpu[0], next_ids));
+    }
+    let pt_refs32: Vec<&[u32]> = vec![&pt[..2100]; 4];
+    let p_c4_32k = engine.profile_batch_decode(&[100, 200, 300, 400], &[32768, 32769, 32770, 32771], &pt_refs32)?;
 
     for (label, p, ntok) in [
         ("Prefill B=128 @ 4k", p_pre4k, 128.0),
@@ -401,6 +419,7 @@ fn cmd_profile_batch() -> Result<()> {
         ("Prefill B=1024 @ 16k", p_pre1024_16k, 1024.0),
         ("Warm Delta B=29 @ 32k", p_warm32k, 29.0),
         ("Decode C=4 @ 4k", p_c4, 4.0),
+        ("Decode C=4 @ 32k", p_c4_32k, 4.0),
         ("Decode C=1 @ 32k", p_c1_32k, 1.0),
     ] {
         println!(
@@ -422,6 +441,14 @@ fn cmd_profile_batch() -> Result<()> {
         ] {
             println!("  {:14}: {:7.2} ms ({:5.1}%)", name, ms, 100.0 * ms / p.total_gpu_ms.max(1e-6));
         }
+    }
+    println!();
+    for (c, base_pos, med, min, next_ids) in unprofiled {
+        println!(
+            "Unprofiled Decode C={c} @ {}k: median={med:.2} ms ({:.1} tok/s) min={min:.2} ms next={next_ids:?}",
+            base_pos / 1024,
+            c as f64 * 1000.0 / med.max(1e-6)
+        );
     }
     Ok(())
 }
@@ -596,10 +623,23 @@ fn cmd_generate(
     let t_dec = Instant::now();
     let mut gen_count = 0usize;
 
-    for step in 0..max_tokens {
-        if tokenizer.is_eos(next_tok) {
-            break;
+    let use_gpu_sample = !sampler.is_greedy();
+    let make_sample_cfg = |sampler: &mut TokenSampler| -> Option<studio_metal::qwen3::Q3SampleConfig> {
+        if !use_gpu_sample {
+            return None;
         }
+        let p = sampler.params().clone();
+        Some(studio_metal::qwen3::Q3SampleConfig {
+            temperature: p.temperature,
+            top_p: p.top_p,
+            top_k: p.top_k as u32,
+            rep_penalty: p.repetition_penalty,
+            rng_seed: sampler.next_gpu_seed(),
+            use_sampling: 1,
+        })
+    };
+
+    if max_tokens > 0 && !tokenizer.is_eos(next_tok) {
         gen_count += 1;
         history.push(next_tok);
         let piece = dec.push(next_tok)?;
@@ -607,16 +647,69 @@ fn cmd_generate(
             stdout.write_all(piece.as_bytes())?;
             stdout.flush()?;
         }
-        if step + 1 >= max_tokens {
-            break;
+        if gen_count < max_tokens {
+            if use_gpu_sample {
+                let recent_start = history.len().saturating_sub(64);
+                engine.set_recent_tokens(&history[recent_start..])?;
+            }
+            let mut cur_slot: u32 = 0;
+            let mut cur_pos: u32 = pos;
+            let cfg0 = make_sample_cfg(&mut sampler);
+            let mut cur_ev = engine.submit_token_paged_sampled_async(
+                cur_slot,
+                false,
+                next_tok,
+                cur_pos,
+                &pt,
+                cfg0.as_ref(),
+            )?;
+            while gen_count < max_tokens {
+                let next_pos = cur_pos + 1;
+                let speculated =
+                    if gen_count + 1 < max_tokens && (next_pos as usize) < (max_seq_len as usize) {
+                        let next_slot = cur_slot ^ 1;
+                        let cfg_next = make_sample_cfg(&mut sampler);
+                        let ev_next = engine.submit_token_paged_sampled_async(
+                            next_slot,
+                            true,
+                            0,
+                            next_pos,
+                            &pt,
+                            cfg_next.as_ref(),
+                        )?;
+                        Some((next_slot, ev_next, next_pos))
+                    } else {
+                        None
+                    };
+
+                let tok = engine.wait_token_paged(cur_slot, cur_ev)?;
+                if tokenizer.is_eos(tok) {
+                    if let Some((s_slot, s_ev, _)) = speculated {
+                        let _ = engine.wait_token_paged(s_slot, s_ev);
+                    }
+                    break;
+                }
+                gen_count += 1;
+                let piece = dec.push(tok)?;
+                if !piece.is_empty() {
+                    stdout.write_all(piece.as_bytes())?;
+                    stdout.flush()?;
+                }
+                if gen_count >= max_tokens {
+                    if let Some((s_slot, s_ev, _)) = speculated {
+                        let _ = engine.wait_token_paged(s_slot, s_ev);
+                    }
+                    break;
+                }
+                if let Some((s_slot, s_ev, s_pos)) = speculated {
+                    cur_slot = s_slot;
+                    cur_ev = s_ev;
+                    cur_pos = s_pos;
+                } else {
+                    break;
+                }
+            }
         }
-        let out = engine.forward_token_paged(next_tok, pos, &pt, true)?;
-        pos += 1;
-        next_tok = if sampler.is_greedy() {
-            out.next_token_id
-        } else {
-            sampler.sample(engine.logits(), &history[history.len().saturating_sub(64)..])
-        };
     }
     let tail = dec.flush()?;
     if !tail.is_empty() {
@@ -656,12 +749,15 @@ fn cmd_serve(host: &str, port: u16, max_seq_len: u32) -> Result<()> {
     let device = require_metal4_apple9()?;
 
     let cwd = env::current_dir()?;
-    let ckpt = Qwen3MappedCheckpoint::open_from_repo_root(Path::new(&cwd))?;
-    let snapshot = ckpt.inspection().resolved_snapshot;
-    drop(ckpt);
-
-    let tokenizer = Arc::new(Qwen3Tokenizer::from_repo_root(Path::new(&cwd))?);
+    let tok_root = cwd.clone();
+    let tok_handle = std::thread::spawn(move || Qwen3Tokenizer::from_repo_root(Path::new(&tok_root)));
     let (mut engine, timings) = loader::load_qwen3_engine(Path::new(&cwd), max_seq_len)?;
+    let tokenizer = Arc::new(
+        tok_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("tokenizer loader thread panicked"))??,
+    );
+    let snapshot = timings.resolved_snapshot.clone();
 
     // Short GPU clock warmup before accepting live traffic.
     for i in 0..4u32 {
