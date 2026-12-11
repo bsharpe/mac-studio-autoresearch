@@ -153,10 +153,11 @@ typedef struct {
     bool is_single_seq_prefill;   // true -> all tokens belong to seq_ids[0] in ascending pos order
     const uint32_t *token_ids;    // [batch_size]
     const uint32_t *positions;    // [batch_size]
-    const uint32_t *seq_ids;      // [batch_size] (each in 0..max_active_seqs-1)
-    const uint32_t *logit_indices;// [num_logit_tokens] (indices in 0..batch_size-1)
+    const uint32_t *seq_ids;      // [batch_size] (each in 0..max_active_seqs-1, must be populated in page_table_seq_slots)
+    const uint32_t *logit_indices;// [num_logit_tokens] (each in 0..batch_size-1)
     const uint32_t *seq_page_tables; // [num_seqs * page_table_stride]
-    uint32_t page_table_stride;   // number of 16-token KV block IDs per sequence row
+    const uint32_t *page_table_seq_slots; // optional [num_seqs]: recurrent slot ID for each row in seq_page_tables (NULL -> dense 0..num_seqs-1)
+    uint32_t page_table_stride;   // number of 16-token KV block IDs per sequence row (1..max_seq_len/16)
     const float *ple_embeds;      // [batch_size * Q4_HIDDEN_DIM] CPU-gathered PLE embeddings (nullable -> zeros)
 } Q4BatchDesc;
 

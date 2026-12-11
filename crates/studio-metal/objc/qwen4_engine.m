@@ -2105,16 +2105,48 @@ static int run_q4_batch_impl(
     char *err_buf,
     size_t err_buf_len)
 {
+    uint32_t max_pages = h.maxSeqLen / Q4_KV_BLOCK_SIZE;
     if (!desc || desc->batch_size == 0u || desc->batch_size > Q4_MAX_BATCH_TOKENS ||
-        desc->num_seqs == 0u || desc->num_seqs > Q4_MAX_BATCH_SEQS ||
+        desc->num_seqs == 0u || desc->num_seqs > Q4_MAX_BATCH_SEQS || desc->num_seqs > h.maxActiveSeqs ||
         desc->num_logit_tokens > Q4_MAX_LOGIT_TOKENS ||
-        !desc->token_ids || !desc->positions || !desc->seq_ids || !desc->seq_page_tables) {
-        q4_set_err(err_buf, err_buf_len, @"Invalid Q4BatchDesc");
+        desc->page_table_stride == 0u || desc->page_table_stride > max_pages ||
+        !desc->token_ids || !desc->positions || !desc->seq_ids || !desc->seq_page_tables ||
+        (desc->num_logit_tokens > 0u && !desc->logit_indices)) {
+        q4_set_err(err_buf, err_buf_len, @"Invalid Q4BatchDesc (bounds or null pointer)");
         return -1;
     }
 
     double t_wall0 = q4_now_ms();
     uint32_t B = desc->batch_size;
+
+    // Validate & scatter page tables into slot-indexed `batchPageTablesBuf[slot * stride]`
+    // so sparse continuous-batching slots (e.g., num_seqs=1, seq_ids=[2]) never read uninitialized rows!
+    bool slot_populated[Q4_MAX_BATCH_SEQS] = { false };
+    uint32_t *dst_pts = (uint32_t *)h.batchPageTablesBuf.contents;
+    size_t row_bytes = (size_t)desc->page_table_stride * sizeof(uint32_t);
+    for (uint32_t r = 0u; r < desc->num_seqs; ++r) {
+        uint32_t slot = desc->page_table_seq_slots ? desc->page_table_seq_slots[r] : r;
+        if (slot >= h.maxActiveSeqs) {
+            q4_set_err(err_buf, err_buf_len, @"page_table_seq_slots entry >= maxActiveSeqs");
+            return -1;
+        }
+        if (slot_populated[slot]) {
+            q4_set_err(err_buf, err_buf_len, @"Duplicate slot in page_table_seq_slots");
+            return -1;
+        }
+        slot_populated[slot] = true;
+        memcpy(dst_pts + (size_t)slot * (size_t)desc->page_table_stride,
+               desc->seq_page_tables + (size_t)r * (size_t)desc->page_table_stride,
+               row_bytes);
+    }
+
+    for (uint32_t j = 0u; j < desc->num_logit_tokens; ++j) {
+        if (desc->logit_indices[j] >= B) {
+            q4_set_err(err_buf, err_buf_len, @"logit_indices entry >= batch_size");
+            return -1;
+        }
+    }
+
     uint32_t max_pos = 0u;
     uint32_t *num_blks_ptr = (uint32_t *)h.batchNumBlksBuf.contents;
     for (uint32_t i = 0u; i < B; ++i) {
@@ -2122,8 +2154,17 @@ static int run_q4_batch_impl(
             q4_set_err(err_buf, err_buf_len, @"Batch token position >= maxSeqLen");
             return -1;
         }
-        if (desc->seq_ids[i] >= h.maxActiveSeqs) {
-            q4_set_err(err_buf, err_buf_len, @"Batch seq_id >= maxActiveSeqs");
+        if ((desc->positions[i] / Q4_KV_BLOCK_SIZE) >= desc->page_table_stride) {
+            q4_set_err(err_buf, err_buf_len, @"Batch token page index >= page_table_stride");
+            return -1;
+        }
+        uint32_t sid = desc->seq_ids[i];
+        if (sid >= h.maxActiveSeqs || !slot_populated[sid]) {
+            q4_set_err(err_buf, err_buf_len, @"Batch seq_id does not map to a populated page table slot");
+            return -1;
+        }
+        if (desc->is_single_seq_prefill && sid != desc->seq_ids[0]) {
+            q4_set_err(err_buf, err_buf_len, @"Single-seq prefill tokens must share seq_ids[0]");
             return -1;
         }
         if (desc->positions[i] > max_pos) max_pos = desc->positions[i];
@@ -2134,11 +2175,9 @@ static int run_q4_batch_impl(
     memcpy(h.batchTokIdsBuf.contents, desc->token_ids, (size_t)B * sizeof(uint32_t));
     memcpy(h.batchPosBuf.contents, desc->positions, (size_t)B * sizeof(uint32_t));
     memcpy(h.batchSeqIdsBuf.contents, desc->seq_ids, (size_t)B * sizeof(uint32_t));
-    if (desc->num_logit_tokens > 0u && desc->logit_indices) {
+    if (desc->num_logit_tokens > 0u) {
         memcpy(h.batchLogitIdxBuf.contents, desc->logit_indices, (size_t)desc->num_logit_tokens * sizeof(uint32_t));
     }
-    memcpy(h.batchPageTablesBuf.contents, desc->seq_page_tables,
-           (size_t)desc->num_seqs * (size_t)desc->page_table_stride * sizeof(uint32_t));
     if (desc->ple_embeds) {
         memcpy(h.batchPleEmbedBuf.contents, desc->ple_embeds, (size_t)B * Q4_HIDDEN_DIM * sizeof(float));
     } else {

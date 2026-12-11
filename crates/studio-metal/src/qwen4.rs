@@ -185,6 +185,7 @@ struct Q4BatchDescRaw {
     seq_ids: *const u32,
     logit_indices: *const u32,
     seq_page_tables: *const u32,
+    page_table_seq_slots: *const u32,
     page_table_stride: u32,
     ple_embeds: *const f32,
 }
@@ -403,10 +404,154 @@ pub struct Q4BatchRequest<'a> {
     pub seq_ids: &'a [u32],
     pub logit_indices: &'a [u32],
     pub seq_page_tables: &'a [u32],
+    /// Optional `[num_seqs]` mapping from each row in `seq_page_tables` to its active recurrent
+    /// `seq_slot` (`0..max_active_seqs-1`). When `None`, rows map densely to `0..num_seqs-1`.
+    pub page_table_seq_slots: Option<&'a [u32]>,
     pub num_seqs: u32,
     pub page_table_stride: u32,
     pub is_single_seq_prefill: bool,
     pub ple_embeds: Option<&'a [f32]>,
+}
+
+fn validate_batch_request(
+    req: &Q4BatchRequest<'_>,
+    max_seq_len: u32,
+    max_active_seqs: u32,
+) -> Result<Q4BatchDescRaw, Metal4Error> {
+    let b = req.token_ids.len();
+    if b == 0 || b > Q4_MAX_BATCH_TOKENS || req.positions.len() != b || req.seq_ids.len() != b {
+        return Err(Metal4Error::Runtime(
+            "invalid Q4BatchRequest token/position/seq_id slice lengths".into(),
+        ));
+    }
+    if req.num_seqs == 0
+        || req.num_seqs as usize > Q4_MAX_BATCH_SEQS
+        || req.num_seqs > max_active_seqs
+    {
+        return Err(Metal4Error::Runtime(format!(
+            "invalid Q4BatchRequest num_seqs {} (max_active_seqs={})",
+            req.num_seqs, max_active_seqs
+        )));
+    }
+    let max_pages = max_seq_len / (Q4_KV_BLOCK_SIZE as u32);
+    if req.page_table_stride == 0 || req.page_table_stride > max_pages {
+        return Err(Metal4Error::Runtime(format!(
+            "invalid Q4BatchRequest page_table_stride {} (1..={})",
+            req.page_table_stride, max_pages
+        )));
+    }
+    let needed_pt = (req.num_seqs as usize)
+        .checked_mul(req.page_table_stride as usize)
+        .ok_or_else(|| Metal4Error::Runtime("page table size overflow".into()))?;
+    if req.seq_page_tables.len() < needed_pt {
+        return Err(Metal4Error::Runtime(format!(
+            "seq_page_tables len {} < num_seqs * page_table_stride ({})",
+            req.seq_page_tables.len(),
+            needed_pt
+        )));
+    }
+    if req.logit_indices.len() > Q4_MAX_LOGIT_TOKENS {
+        return Err(Metal4Error::Runtime(format!(
+            "logit_indices len {} > Q4_MAX_LOGIT_TOKENS ({})",
+            req.logit_indices.len(),
+            Q4_MAX_LOGIT_TOKENS
+        )));
+    }
+    for &li in req.logit_indices {
+        if li as usize >= b {
+            return Err(Metal4Error::Runtime(format!(
+                "logit_indices entry {li} >= batch_size {b}"
+            )));
+        }
+    }
+
+    let mut populated = [false; Q4_MAX_BATCH_SEQS];
+    let pt_slots_ptr = match req.page_table_seq_slots {
+        Some(slots) => {
+            if slots.len() != req.num_seqs as usize {
+                return Err(Metal4Error::Runtime(format!(
+                    "page_table_seq_slots len {} != num_seqs {}",
+                    slots.len(),
+                    req.num_seqs
+                )));
+            }
+            for &slot in slots {
+                if slot >= max_active_seqs {
+                    return Err(Metal4Error::Runtime(format!(
+                        "page_table_seq_slots entry {slot} >= max_active_seqs {max_active_seqs}"
+                    )));
+                }
+                if populated[slot as usize] {
+                    return Err(Metal4Error::Runtime(format!(
+                        "duplicate slot {slot} in page_table_seq_slots"
+                    )));
+                }
+                populated[slot as usize] = true;
+            }
+            slots.as_ptr()
+        }
+        None => {
+            for r in 0..(req.num_seqs as usize) {
+                populated[r] = true;
+            }
+            std::ptr::null()
+        }
+    };
+
+    for i in 0..b {
+        let pos = req.positions[i];
+        if pos >= max_seq_len {
+            return Err(Metal4Error::Runtime(format!(
+                "positions[{i}]={pos} >= max_seq_len {max_seq_len}"
+            )));
+        }
+        if (pos / (Q4_KV_BLOCK_SIZE as u32)) >= req.page_table_stride {
+            return Err(Metal4Error::Runtime(format!(
+                "positions[{i}]={pos} page index >= page_table_stride {}",
+                req.page_table_stride
+            )));
+        }
+        let sid = req.seq_ids[i];
+        if sid >= max_active_seqs || !populated[sid as usize] {
+            return Err(Metal4Error::Runtime(format!(
+                "seq_ids[{i}]={sid} does not map to a populated page table slot"
+            )));
+        }
+        if req.is_single_seq_prefill && sid != req.seq_ids[0] {
+            return Err(Metal4Error::Runtime(
+                "single-seq prefill tokens must share seq_ids[0]".into(),
+            ));
+        }
+    }
+
+    let ple_ptr = match req.ple_embeds {
+        Some(s) => {
+            if s.len() != b * Q4_HIDDEN_DIM {
+                return Err(Metal4Error::Runtime(format!(
+                    "batch ple_embeds len {} != {}",
+                    s.len(),
+                    b * Q4_HIDDEN_DIM
+                )));
+            }
+            s.as_ptr()
+        }
+        None => std::ptr::null(),
+    };
+
+    Ok(Q4BatchDescRaw {
+        batch_size: b as u32,
+        num_seqs: req.num_seqs,
+        num_logit_tokens: req.logit_indices.len() as u32,
+        is_single_seq_prefill: req.is_single_seq_prefill,
+        token_ids: req.token_ids.as_ptr(),
+        positions: req.positions.as_ptr(),
+        seq_ids: req.seq_ids.as_ptr(),
+        logit_indices: req.logit_indices.as_ptr(),
+        seq_page_tables: req.seq_page_tables.as_ptr(),
+        page_table_seq_slots: pt_slots_ptr,
+        page_table_stride: req.page_table_stride,
+        ple_embeds: ple_ptr,
+    })
 }
 
 pub struct Qwen4Metal4Engine {
@@ -683,36 +828,7 @@ impl Qwen4Metal4Engine {
     }
 
     pub fn forward_batch(&mut self, req: &Q4BatchRequest<'_>) -> Result<Q4BatchOutput, Metal4Error> {
-        let b = req.token_ids.len();
-        if b == 0 || b > Q4_MAX_BATCH_TOKENS || req.positions.len() != b || req.seq_ids.len() != b {
-            return Err(Metal4Error::Runtime("invalid Q4BatchRequest slice lengths".into()));
-        }
-        let ple_ptr = match req.ple_embeds {
-            Some(s) => {
-                if s.len() != b * Q4_HIDDEN_DIM {
-                    return Err(Metal4Error::Runtime(format!(
-                        "batch ple_embeds len {} != {}",
-                        s.len(),
-                        b * Q4_HIDDEN_DIM
-                    )));
-                }
-                s.as_ptr()
-            }
-            None => std::ptr::null(),
-        };
-        let raw_desc = Q4BatchDescRaw {
-            batch_size: b as u32,
-            num_seqs: req.num_seqs,
-            num_logit_tokens: req.logit_indices.len() as u32,
-            is_single_seq_prefill: req.is_single_seq_prefill,
-            token_ids: req.token_ids.as_ptr(),
-            positions: req.positions.as_ptr(),
-            seq_ids: req.seq_ids.as_ptr(),
-            logit_indices: req.logit_indices.as_ptr(),
-            seq_page_tables: req.seq_page_tables.as_ptr(),
-            page_table_stride: req.page_table_stride,
-            ple_embeds: ple_ptr,
-        };
+        let raw_desc = validate_batch_request(req, self.max_seq_len, self.max_active_seqs)?;
         let mut out = Q4BatchOutput::default();
         let mut err_buf = [0 as c_char; 512];
         let rc = unsafe {
@@ -731,21 +847,7 @@ impl Qwen4Metal4Engine {
     }
 
     pub fn profile_batch(&mut self, req: &Q4BatchRequest<'_>) -> Result<Q4StageProfile, Metal4Error> {
-        let b = req.token_ids.len();
-        let ple_ptr = req.ple_embeds.map_or(std::ptr::null(), |s| s.as_ptr());
-        let raw_desc = Q4BatchDescRaw {
-            batch_size: b as u32,
-            num_seqs: req.num_seqs,
-            num_logit_tokens: req.logit_indices.len() as u32,
-            is_single_seq_prefill: req.is_single_seq_prefill,
-            token_ids: req.token_ids.as_ptr(),
-            positions: req.positions.as_ptr(),
-            seq_ids: req.seq_ids.as_ptr(),
-            logit_indices: req.logit_indices.as_ptr(),
-            seq_page_tables: req.seq_page_tables.as_ptr(),
-            page_table_stride: req.page_table_stride,
-            ple_embeds: ple_ptr,
-        };
+        let raw_desc = validate_batch_request(req, self.max_seq_len, self.max_active_seqs)?;
         let mut out = Q4StageProfile::default();
         let mut err_buf = [0 as c_char; 512];
         let rc = unsafe {
@@ -994,5 +1096,64 @@ mod tests {
             "Batched SGMM/indexer parity failed: max_err={} cos={}",
             res.max_abs_error, res.cosine_sim
         );
+    }
+
+    #[test]
+    fn qwen4_batch_request_validation_enforces_sparse_slots_and_bounds() {
+        let toks = [10u32, 20u32];
+        let pos = [0u32, 17u32];
+        let seqs_sparse = [1u32, 3u32];
+        let logits = [0u32, 1u32];
+        let pts = [0u32, 1u32, 2u32, 3u32]; // 2 seqs * stride 2
+
+        // Valid sparse continuous-batching slots [1, 3]
+        let ok_sparse = Q4BatchRequest {
+            token_ids: &toks,
+            positions: &pos,
+            seq_ids: &seqs_sparse,
+            logit_indices: &logits,
+            seq_page_tables: &pts,
+            page_table_seq_slots: Some(&[1, 3]),
+            num_seqs: 2,
+            page_table_stride: 2,
+            is_single_seq_prefill: false,
+            ple_embeds: None,
+        };
+        assert!(validate_batch_request(&ok_sparse, 1024, 4).is_ok());
+
+        // Missing page_table_seq_slots when seq_ids uses slot 3 > num_seqs must fail!
+        let bad_unmapped = Q4BatchRequest {
+            page_table_seq_slots: None,
+            ..ok_sparse
+        };
+        assert!(validate_batch_request(&bad_unmapped, 1024, 4).is_err());
+
+        // Short page table slice must fail!
+        let bad_short_pt = Q4BatchRequest {
+            seq_page_tables: &pts[..3],
+            ..ok_sparse
+        };
+        assert!(validate_batch_request(&bad_short_pt, 1024, 4).is_err());
+
+        // Out-of-bounds logit_indices must fail!
+        let bad_logit = Q4BatchRequest {
+            logit_indices: &[2],
+            ..ok_sparse
+        };
+        assert!(validate_batch_request(&bad_logit, 1024, 4).is_err());
+
+        // Position page index >= page_table_stride must fail!
+        let bad_pos_stride = Q4BatchRequest {
+            positions: &[0, 32],
+            ..ok_sparse
+        };
+        assert!(validate_batch_request(&bad_pos_stride, 1024, 4).is_err());
+
+        // Duplicate sparse slots must fail!
+        let bad_dup_slot = Q4BatchRequest {
+            page_table_seq_slots: Some(&[1, 1]),
+            ..ok_sparse
+        };
+        assert!(validate_batch_request(&bad_dup_slot, 1024, 4).is_err());
     }
 }

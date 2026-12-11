@@ -144,7 +144,7 @@ struct Q4HcDownParams {
 
 kernel void q4_hc_norm_down_c1(
     device const float* h4_in [[buffer(0)]],        // [8192]
-    device const bfloat* hc_norm_w [[buffer(1)]],   // [8192] centered (1 + w)
+    device const bfloat* hc_norm_w [[buffer(1)]],   // [8192] plain folded RMSNorm weight
     device const uint4* down_w [[buffer(2)]],       // [out_rows, 256] uint4
     device const bfloat2* down_sb2 [[buffer(3)]],   // [out_rows, 128] bfloat2
     device float* n_out [[buffer(4)]],              // [8192] written by TG 0
@@ -278,7 +278,7 @@ kernel void q4_hc_up_mix_c1(
 //     Grid: (4, B, 1), threadsPerThreadgroup = 256.
 kernel void q4_batch_group_rmsnorm(
     device const float* h4_in [[buffer(0)]],      // [B, 8192]
-    device const bfloat* norm_w [[buffer(1)]],    // [8192] centered (1 + w)
+    device const bfloat* norm_w [[buffer(1)]],    // [8192] plain folded RMSNorm weight
     device float* n_out [[buffer(2)]],            // [B, 8192]
     constant float& rms_eps [[buffer(3)]],
     uint2 tgid [[threadgroup_position_in_grid]],
@@ -382,9 +382,9 @@ struct Q4PleParams {
 kernel void q4_ple_gate_conv_add_c1(
     device float* h4 [[buffer(0)]],                // [8192] in-place H += out
     device const float* ple_kv [[buffer(1)]],      // [10240] = keys[8192] + value[2048]
-    device const bfloat* norm_key [[buffer(2)]],   // [8192] centered (1+w)
-    device const bfloat* norm_query [[buffer(3)]], // [8192] centered (1+w)
-    device const bfloat* norm_conv [[buffer(4)]],  // [8192] centered (1+w)
+    device const bfloat* norm_key [[buffer(2)]],   // [8192] plain folded RMSNorm weight
+    device const bfloat* norm_query [[buffer(3)]], // [8192] plain folded RMSNorm weight
+    device const bfloat* norm_conv [[buffer(4)]],  // [8192] plain folded RMSNorm weight
     device const bfloat* conv_w [[buffer(5)]],     // [8192, 4] BF16
     device float* ple_conv_state [[buffer(6)]],    // [max_seqs, 9, 8192]
     constant Q4PleParams& p [[buffer(7)]],
@@ -985,15 +985,15 @@ struct Q4FullQkParams {
     float rms_eps;
 };
 
-// D1. Fused QK-Norm (centered 1+w, dim=256) + Partial NeoX RoPE (64 dims) + Paged BF16 KV Append!
+// D1. Fused QK-Norm (plain folded w, dim=256) + Partial NeoX RoPE (64 dims) + Paged BF16 KV Append!
 //     Works for BOTH C=1 (batch_size=1) and batched prefill/decode!
 //     Writes rotated & pre-scaled Q into `q_rot[B, 16, 256]` (scaled by scale*log2e for 1-cycle exp2!).
 //     Writes gate into `q_gate[B, 16, 256]` (or leaves in `qkv_idx` for direct epilogue read).
 //     Grid: (18 heads: 0..15=Q, 16..17=K+V, batch_size, 1), threadsPerThreadgroup = 64 (2 simdgroups = 256 via float4).
 kernel void q4_full_qk_rope_kv_append(
     device const float* batch_qkv_idx [[buffer(0)]], // [B, 9856]: Q+G[8192], K[512], V[512], Idx[640]
-    device const bfloat* q_norm_w [[buffer(1)]],     // [256] centered (1+w)
-    device const bfloat* k_norm_w [[buffer(2)]],     // [256] centered (1+w)
+    device const bfloat* q_norm_w [[buffer(1)]],     // [256] plain folded RMSNorm weight
+    device const bfloat* k_norm_w [[buffer(2)]],     // [256] plain folded RMSNorm weight
     device const float* rope_inv_freq [[buffer(3)]], // [32] precomputed inv_freq for 64 rotary dims
     device const uint* positions [[buffer(4)]],      // [B]
     device const uint* seq_ids [[buffer(5)]],        // [B]
