@@ -2192,7 +2192,13 @@ static int run_q4_batch_impl(
     [h.commandBuffer beginCommandBufferWithAllocator:h.allocator];
     id<MTL4ComputeCommandEncoder> enc = [h.commandBuffer computeCommandEncoder];
 
-    [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:0];
+    uint32_t ts_idx = 0;
+    #define TS_MARK() do { if (do_profile && ts_idx < 1024u) [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:ts_idx++]; } while (0)
+    if (!do_profile) {
+        [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:0];
+    } else {
+        TS_MARK(); // 0: start
+    }
 
     // 1. Batched Embedding -> batch_H4[B, 4, 2048]
     [enc setComputePipelineState:h.psoBatchEmbed];
@@ -2204,6 +2210,7 @@ static int run_q4_batch_impl(
     [enc setArgumentTable:h.argTable];
     [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     q4_barrier(enc);
+    TS_MARK(); // 1: post embed
 
     const Q4ModelAddrs addrs = h.addrs;
     uint32_t score_stride = h.maxSeqLen >> 2;
@@ -2213,11 +2220,17 @@ static int run_q4_batch_impl(
         if (decode_splits > Q4_MAX_BATCH_DECODE_SPLITS) decode_splits = Q4_MAX_BATCH_DECODE_SPLITS;
     }
 
+    uint32_t ts_ple[2] = {0}, ts_hc[81][2] = {{0}}, ts_lin[30][2] = {{0}};
+    uint32_t ts_idx_k[10][2] = {{0}}, ts_full[10][2] = {{0}};
+    uint32_t ts_rtr[40][2] = {{0}}, ts_mgu[40][2] = {{0}}, ts_mdn[40][2] = {{0}};
+    uint32_t hc_cnt = 0;
+
     for (uint32_t l = 0u; l < Q4_NUM_LAYERS; ++l) {
         const Q4LayerAddrs *L = &addrs.layers[l];
 
         // Layer 1 PLE block
         if (l == addrs.ple_layer_idx) {
+            if (do_profile) { ts_ple[0] = ts_idx; TS_MARK(); }
             encode_q4_batch_gemm(h, enc, &addrs.ple.kv_proj,
                                  h.batchPleEmbedBuf.gpuAddress, h.batchPleKvBuf.gpuAddress, h.batchHcInjectWBuf.gpuAddress,
                                  10240u, Q4_HIDDEN_DIM, B, 10240u, 0u, u_ptr, u_gpu, &u_cur);
@@ -2248,13 +2261,17 @@ static int run_q4_batch_impl(
             [enc dispatchThreadgroups:MTLSizeMake(Q4_HC_DIM / 128u, desc->is_single_seq_prefill ? 1u : B, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             q4_barrier(enc);
+            if (do_profile) { ts_ple[1] = ts_idx; TS_MARK(); }
         }
 
         // Attn Hyper-Connection
+        if (do_profile) { ts_hc[hc_cnt][0] = ts_idx; TS_MARK(); }
         encode_q4_batch_hc(h, enc, &L->attn_hc, B, true, u_ptr, u_gpu, &u_cur);
+        if (do_profile) { ts_hc[hc_cnt][1] = ts_idx; TS_MARK(); hc_cnt++; }
 
         if (L->is_full_attn == 0u) {
             uint32_t lin_i = L->full_or_linear_idx;
+            if (do_profile) { ts_lin[lin_i][0] = ts_idx; TS_MARK(); }
             encode_q4_batch_gemm(h, enc, &L->lin_in_proj_qkvzab,
                                  h.batchXBuf.gpuAddress, h.batchQkvBuf.gpuAddress, h.batchHcInjectWBuf.gpuAddress,
                                  12352u, Q4_HIDDEN_DIM, B, 12352u, 0u, u_ptr, u_gpu, &u_cur);
@@ -2311,13 +2328,16 @@ static int run_q4_batch_impl(
             encode_q4_batch_gemm(h, enc, &L->lin_out_proj,
                                  h.batchAttnOutBuf.gpuAddress, h.batchH4Buf.gpuAddress, h.batchHcInjectWBuf.gpuAddress,
                                  Q4_HIDDEN_DIM, 4096u, B, Q4_HC_DIM, 1u, u_ptr, u_gpu, &u_cur);
+            if (do_profile) { ts_lin[lin_i][1] = ts_idx; TS_MARK(); }
         } else {
             uint32_t fi = L->full_or_linear_idx;
+            if (do_profile) { ts_full[fi][0] = ts_idx; TS_MARK(); }
             encode_q4_batch_gemm(h, enc, &L->full_qkv_idx_proj,
                                  h.batchXBuf.gpuAddress, h.batchQkvBuf.gpuAddress, h.batchHcInjectWBuf.gpuAddress,
                                  9856u, Q4_HIDDEN_DIM, B, 9856u, 0u, u_ptr, u_gpu, &u_cur);
 
             // Indexer raw append + block pool (2 passes so prefill blocks pool cleanly!)
+            if (do_profile) { ts_idx_k[fi][0] = ts_idx; TS_MARK(); }
             Q4BatchIndexerUpdateParams biup = {
                 .batch_size = B,
                 .full_layer_idx = fi,
@@ -2393,6 +2413,7 @@ static int run_q4_batch_impl(
                     q4_barrier(enc);
                 }
             }
+            if (do_profile) { ts_idx_k[fi][1] = ts_idx; TS_MARK(); }
 
             // Batched QK-Norm + Partial RoPE (64 dims) + Paged BF16 KV Append
             Q4FullQkParams qkp = {
@@ -2479,12 +2500,16 @@ static int run_q4_batch_impl(
             encode_q4_batch_gemm(h, enc, &L->full_o_proj,
                                  h.batchAttnOutBuf.gpuAddress, h.batchH4Buf.gpuAddress, h.batchHcInjectWBuf.gpuAddress,
                                  Q4_HIDDEN_DIM, 4096u, B, Q4_HC_DIM, 1u, u_ptr, u_gpu, &u_cur);
+            if (do_profile) { ts_full[fi][1] = ts_idx; TS_MARK(); }
         }
 
         // MLP Hyper-Connection
+        if (do_profile) { ts_hc[hc_cnt][0] = ts_idx; TS_MARK(); }
         encode_q4_batch_hc(h, enc, &L->mlp_hc, B, true, u_ptr, u_gpu, &u_cur);
+        if (do_profile) { ts_hc[hc_cnt][1] = ts_idx; TS_MARK(); hc_cnt++; }
 
         // Batched MoE: BF16 router + shared_expert_gate
+        if (do_profile) { ts_rtr[l][0] = ts_idx; TS_MARK(); }
         [enc setComputePipelineState:h.psoRouterBf16];
         [h.argTable setAddress:L->router_gate_bf16 atIndex:0];
         [h.argTable setAddress:L->shared_expert_gate.weight atIndex:1];
@@ -2524,8 +2549,10 @@ static int run_q4_batch_impl(
         [enc setArgumentTable:h.argTable];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         q4_barrier(enc);
+        if (do_profile) { ts_rtr[l][1] = ts_idx; TS_MARK(); }
 
         // Routed MoE Gate+Up+SiLU & Down (bandwidth GEMV for B<=8, 7.5 KiB BK=32 SGMM for B>8 = Rule #1!)
+        if (do_profile) { ts_mgu[l][0] = ts_idx; TS_MARK(); }
         if (B <= 8u) {
             uint32_t max_act = (B * 8u < 256u) ? (B * 8u) : 256u;
             [enc setComputePipelineState:h.psoBatchMoeGateUpQ4];
@@ -2540,6 +2567,7 @@ static int run_q4_batch_impl(
             [enc setArgumentTable:h.argTable];
             [enc dispatchThreadgroups:MTLSizeMake(Q4_MOE_INTER / 4u, max_act, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             q4_barrier(enc);
+            if (do_profile) { ts_mgu[l][1] = ts_idx; TS_MARK(); ts_mdn[l][0] = ts_idx; TS_MARK(); }
 
             [enc setComputePipelineState:h.psoBatchMoeDownQ4];
             [h.argTable setAddress:L->moe_down_proj.weight atIndex:0];
@@ -2571,6 +2599,7 @@ static int run_q4_batch_impl(
             [enc setArgumentTable:h.argTable];
             [enc dispatchThreadgroups:MTLSizeMake(Q4_MOE_INTER / 32u, max_tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             q4_barrier(enc);
+            if (do_profile) { ts_mgu[l][1] = ts_idx; TS_MARK(); ts_mdn[l][0] = ts_idx; TS_MARK(); }
 
             [enc setComputePipelineState:h.psoBatchMoeDownSgmm];
             [h.argTable setAddress:L->moe_down_proj.weight atIndex:0];
@@ -2614,12 +2643,16 @@ static int run_q4_batch_impl(
         [enc setArgumentTable:h.argTable];
         [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN_DIM / 256u, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         q4_barrier(enc);
+        if (do_profile) { ts_mdn[l][1] = ts_idx; TS_MARK(); }
     }
 
+    uint32_t ts_lm[2] = {0}, ts_am[2] = {0};
     if (desc->num_logit_tokens > 0u) {
         uint32_t nl = desc->num_logit_tokens;
         // Final HC Mixer (no final norm!)
+        if (do_profile) { ts_hc[hc_cnt][0] = ts_idx; TS_MARK(); }
         encode_q4_batch_hc(h, enc, &addrs.final_hc_mixer, B, false, u_ptr, u_gpu, &u_cur);
+        if (do_profile) { ts_hc[hc_cnt][1] = ts_idx; TS_MARK(); hc_cnt++; }
 
         // Gather only the `nl` requested logit tokens -> batchLogitInBuf[nl, 2048]
         [enc setComputePipelineState:h.psoBatchGatherRows];
@@ -2631,9 +2664,11 @@ static int run_q4_batch_impl(
         q4_barrier(enc);
 
         // lm_head [248320, 2048]
+        if (do_profile) { ts_lm[0] = ts_idx; TS_MARK(); }
         encode_q4_batch_gemm(h, enc, &addrs.lm_head,
                              h.batchLogitInBuf.gpuAddress, h.batchLogitsBuf.gpuAddress, h.batchHcInjectWBuf.gpuAddress,
                              Q4_VOCAB_SIZE, Q4_HIDDEN_DIM, nl, Q4_VOCAB_SIZE, 0u, u_ptr, u_gpu, &u_cur);
+        if (do_profile) { ts_lm[1] = ts_idx; TS_MARK(); ts_am[0] = ts_idx; TS_MARK(); }
 
         uint32_t vocab = Q4_VOCAB_SIZE;
         uint64_t va = q4_push_uniform(u_ptr, u_gpu, &u_cur, &vocab, sizeof(uint32_t));
@@ -2652,20 +2687,25 @@ static int run_q4_batch_impl(
         [h.argTable setAddress:h.batchArgmaxOutBuf.gpuAddress atIndex:2];
         [enc setArgumentTable:h.argTable];
         [enc dispatchThreadgroups:MTLSizeMake(nl, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        if (do_profile) { ts_am[1] = ts_idx; TS_MARK(); }
     }
 
-    [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:1];
+    if (!do_profile) {
+        [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:1];
+    }
     [enc endEncoding];
     [h.commandBuffer endCommandBuffer];
     q4_submit_and_wait(h);
 
     double wall_ms = q4_now_ms() - t_wall0;
-    NSData *ts_data = [h.counterHeap resolveCounterRange:NSMakeRange(0, 2)];
     double gpu_ms = wall_ms;
-    if (ts_data && ts_data.length >= 2 * sizeof(MTL4TimestampHeapEntry)) {
-        const MTL4TimestampHeapEntry *entries = (const MTL4TimestampHeapEntry *)ts_data.bytes;
-        if (entries[1].timestamp > entries[0].timestamp) {
-            gpu_ms = (double)(entries[1].timestamp - entries[0].timestamp) / 24000.0;
+    if (!do_profile) {
+        NSData *ts_data = [h.counterHeap resolveCounterRange:NSMakeRange(0, 2)];
+        if (ts_data && ts_data.length >= 2 * sizeof(MTL4TimestampHeapEntry)) {
+            const MTL4TimestampHeapEntry *entries = (const MTL4TimestampHeapEntry *)ts_data.bytes;
+            if (entries[1].timestamp > entries[0].timestamp) {
+                gpu_ms = (double)(entries[1].timestamp - entries[0].timestamp) / 24000.0;
+            }
         }
     }
 
@@ -2678,10 +2718,38 @@ static int run_q4_batch_impl(
                    (size_t)desc->num_logit_tokens * sizeof(uint32_t));
         }
     }
-    if (do_profile && out_profile) {
+    if (do_profile && out_profile && ts_idx >= 2u) {
+        NSData *ts_data = [h.counterHeap resolveCounterRange:NSMakeRange(0, ts_idx)];
         memset(out_profile, 0, sizeof(*out_profile));
-        out_profile->total_gpu_ms = gpu_ms;
+        if (ts_data && ts_data.length >= ts_idx * sizeof(MTL4TimestampHeapEntry)) {
+            const MTL4TimestampHeapEntry *entries = (const MTL4TimestampHeapEntry *)ts_data.bytes;
+            #define DIFF_MS(a, b) (((b) > (a) && entries[(b)].timestamp > entries[(a)].timestamp) ? ((double)(entries[(b)].timestamp - entries[(a)].timestamp) / 24000.0) : 0.0)
+            out_profile->total_gpu_ms = DIFF_MS(0, ts_idx - 1u);
+            out_profile->embed_ms = DIFF_MS(0, 1);
+            out_profile->ple_ms = DIFF_MS(ts_ple[0], ts_ple[1]);
+            for (uint32_t i = 0u; i < hc_cnt; ++i) out_profile->hc_ms += DIFF_MS(ts_hc[i][0], ts_hc[i][1]);
+            for (uint32_t i = 0u; i < 30u; ++i) out_profile->linear_attn_ms += DIFF_MS(ts_lin[i][0], ts_lin[i][1]);
+            for (uint32_t i = 0u; i < 10u; ++i) {
+                double idx_ms = DIFF_MS(ts_idx_k[i][0], ts_idx_k[i][1]);
+                double fl_ms = DIFF_MS(ts_full[i][0], ts_full[i][1]);
+                out_profile->indexer_ms += idx_ms;
+                out_profile->full_attn_ms += (fl_ms > idx_ms) ? (fl_ms - idx_ms) : 0.0;
+            }
+            for (uint32_t i = 0u; i < 40u; ++i) {
+                out_profile->router_ms += DIFF_MS(ts_rtr[i][0], ts_rtr[i][1]);
+                out_profile->moe_gate_up_ms += DIFF_MS(ts_mgu[i][0], ts_mgu[i][1]);
+                out_profile->moe_down_ms += DIFF_MS(ts_mdn[i][0], ts_mdn[i][1]);
+            }
+            out_profile->lm_head_ms = DIFF_MS(ts_lm[0], ts_lm[1]);
+            out_profile->argmax_ms = DIFF_MS(ts_am[0], ts_am[1]);
+            out_profile->accounted_ms = out_profile->embed_ms + out_profile->ple_ms + out_profile->hc_ms
+                + out_profile->linear_attn_ms + out_profile->full_attn_ms + out_profile->indexer_ms
+                + out_profile->router_ms + out_profile->moe_gate_up_ms + out_profile->moe_down_ms
+                + out_profile->lm_head_ms + out_profile->argmax_ms;
+            #undef DIFF_MS
+        }
     }
+    #undef TS_MARK
     return 0;
 }
 
