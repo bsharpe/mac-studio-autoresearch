@@ -142,27 +142,29 @@ struct Q4HcDownParams {
     float rms_eps;
 };
 
+// A2. C=1 Fused Group-RMSNorm + HC Mix-Down (1 row/TG = 260 TGs = 6.5 waves on 40 cores!)
+//     Each simdgroup `sid` (0..3) owns stream `sid` (2048 cols): computes inv_rms in register,
+//     dot-products its stream's 64 uint4s (2 bursts), and TGs 0..3 each write 1 stream of n_out.
+//     Grid: (out_rows, 1, 1), threadsPerThreadgroup = 128.
 kernel void q4_hc_norm_down_c1(
     device const float* h4_in [[buffer(0)]],        // [8192]
     device const bfloat* hc_norm_w [[buffer(1)]],   // [8192] plain folded RMSNorm weight
     device const uint4* down_w [[buffer(2)]],       // [out_rows, 256] uint4
     device const bfloat2* down_sb2 [[buffer(3)]],   // [out_rows, 128] bfloat2
-    device float* n_out [[buffer(4)]],              // [8192] written by TG 0
+    device float* n_out [[buffer(4)]],              // [8192] written in parallel by TGs 0..3
     device float* m_out [[buffer(5)]],              // [256] silu(down/4)
     device float* inject_w_out [[buffer(6)]],       // [4] 2*sigmoid(inject/4)
     constant Q4HcDownParams& p [[buffer(7)]],
-    uint tgid [[threadgroup_position_in_grid]],
+    uint row [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
-    threadgroup float tg_inv_rms[4];
-    uint sid = tid >> 5;   // 0..3
+    uint sid = tid >> 5;   // 0..3 = stream index!
     uint lane = tid & 31u; // 0..31
 
     device const float4* h4_all = (device const float4*)h4_in;
     device const bfloat4* nw4_all = (device const bfloat4*)hc_norm_w;
 
-    // Each simdgroup `sid` computes inv_rms for stream `sid` (512 float4s = 16 per lane)!
-    // ZERO inter-simdgroup reduction needed for inv_rms!
+    // Each simdgroup `sid` computes inv_rms for stream `sid` (512 float4s = 16 per lane)
     uint st_base4 = sid * 512u;
     float sq = 0.0f;
     for (uint i = lane; i < 512u; i += 32u) {
@@ -170,59 +172,53 @@ kernel void q4_hc_norm_down_c1(
         sq += dot(v, v);
     }
     sq = simd_sum(sq);
-    float inv_rms_my_stream = rsqrt(sq * (1.0f / 2048.0f) + p.rms_eps);
-    if (lane == 0u) {
-        tg_inv_rms[sid] = inv_rms_my_stream;
-    }
-    if (tgid == 0u) {
+    float inv_rms = rsqrt(sq * (1.0f / 2048.0f) + p.rms_eps);
+
+    // Parallelize n_out write across TGs 0..3 (1 stream per TG -> zero single-TG straggler!)
+    if (row == sid) {
         device float4* n4_out = (device float4*)n_out;
         for (uint i = lane; i < 512u; i += 32u) {
             float4 v = h4_all[st_base4 + i];
             float4 w = float4(nw4_all[st_base4 + i]);
-            n4_out[st_base4 + i] = v * (inv_rms_my_stream * w);
+            n4_out[st_base4 + i] = v * (inv_rms * w);
         }
     }
+
+    ulong w_row_base = (ulong)row * 256ul + (ulong)sid * 64ul;
+    ulong sb_row_base = (ulong)row * 128ul + (ulong)sid * 32ul;
+
+    float st_acc = 0.0f;
+    #pragma unroll
+    for (uint half_i = 0u; half_i < 2u; ++half_i) {
+        uint u4_local = half_i * 32u + lane;
+        uint u4_idx = sid * 64u + u4_local;
+        uint grp = u4_local >> 1;
+        uint4 wv = down_w[w_row_base + (ulong)u4_local];
+        uint x_base = u4_idx << 3;
+        float qx = 0.0f;
+        float sum_x = 0.0f;
+        #define HC_DSTEP(pw, j0, j1) do { \
+            float4 xa = h4_all[x_base + (j0)] * float4(nw4_all[x_base + (j0)]); \
+            float4 xb = h4_all[x_base + (j1)] * float4(nw4_all[x_base + (j1)]); \
+            sum_x += ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w)); \
+            qx += q4_word_dot((pw), xa, xb); \
+        } while (0)
+        HC_DSTEP(wv.x, 0, 1);
+        HC_DSTEP(wv.y, 2, 3);
+        HC_DSTEP(wv.z, 4, 5);
+        HC_DSTEP(wv.w, 6, 7);
+        #undef HC_DSTEP
+        float2 sb = float2(down_sb2[sb_row_base + (ulong)grp]);
+        st_acc = fma(sb.x, qx, fma(sb.y, sum_x, st_acc));
+    }
+
+    threadgroup float tg_st[4];
+    float st_val = simd_sum(st_acc) * inv_rms;
+    if (lane == 0u) tg_st[sid] = st_val;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint row = tgid * 4u + sid;
-    if (row >= p.out_rows) return;
-
-    ulong w_row_base = (ulong)row * 256ul;
-    ulong sb_row_base = (ulong)row * 128ul;
-
-    float total_acc = 0.0f;
-    // 4 streams, each stream = 2048 cols = 64 uint4s = 2 coalesced 512B bursts!
-    #pragma unroll
-    for (uint st = 0u; st < 4u; ++st) {
-        float st_acc = 0.0f;
-        float ir = tg_inv_rms[st];
-        uint u4_st_base = st * 64u;
-        for (uint half_i = 0u; half_i < 2u; ++half_i) {
-            uint u4_idx = u4_st_base + half_i * 32u + lane;
-            uint grp = u4_idx >> 1;
-            uint4 wv = down_w[w_row_base + (ulong)u4_idx];
-            uint x_base = u4_idx << 3;
-            float qx = 0.0f;
-            float sum_x = 0.0f;
-            #define HC_DSTEP(pw, j0, j1) do { \
-                float4 xa = h4_all[x_base + (j0)] * float4(nw4_all[x_base + (j0)]); \
-                float4 xb = h4_all[x_base + (j1)] * float4(nw4_all[x_base + (j1)]); \
-                sum_x += ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w)); \
-                qx += q4_word_dot((pw), xa, xb); \
-            } while (0)
-            HC_DSTEP(wv.x, 0, 1);
-            HC_DSTEP(wv.y, 2, 3);
-            HC_DSTEP(wv.z, 4, 5);
-            HC_DSTEP(wv.w, 6, 7);
-            #undef HC_DSTEP
-            float2 sb = float2(down_sb2[sb_row_base + (ulong)grp]);
-            st_acc = fma(sb.x, qx, fma(sb.y, sum_x, st_acc));
-        }
-        total_acc = fma(st_acc, ir, total_acc);
-    }
-
-    float val = simd_sum(total_acc);
-    if (lane == 0u) {
+    if (tid == 0u) {
+        float val = (tg_st[0] + tg_st[1]) + (tg_st[2] + tg_st[3]);
         if (p.has_inject != 0u && row >= p.inject_row_offset && row < p.inject_row_offset + 4u) {
             inject_w_out[row - p.inject_row_offset] = 2.0f * q4_sigmoid(val * 0.25f);
         } else {
@@ -233,10 +229,8 @@ kernel void q4_hc_norm_down_c1(
 }
 
 // A3. C=1 Fused Mix-Up (8192 x 256) + Sigmoid + 4-Stream Mean -> x[2048]
-//     ZERO g[8192] DRAM write! ZERO SRAM! ZERO barriers!
-//     in_cols = 256 = 32 u32 words -> EXACTLY 1 u32 word per lane!
-//     1 simdgroup handles 1 channel `c` across all 4 streams (rows c, 2048+c, 4096+c, 6144+c).
-//     Grid: (2048 / 4 = 512, 1, 1), threadsPerThreadgroup = 128 (4 simdgroups).
+//     2 channels/SG (8 rows/SG = 256 TGs = 6.4 waves on 40 cores), prefetches all 4 streams for MLP!
+//     Grid: (2048 / 8 = 256, 1, 1), threadsPerThreadgroup = 128 (4 simdgroups).
 kernel void q4_hc_up_mix_c1(
     device const uint* up_w_u32 [[buffer(0)]],    // [8192, 32] u32
     device const bfloat2* up_sb2 [[buffer(1)]],   // [8192, 4] bfloat2
@@ -248,29 +242,56 @@ kernel void q4_hc_up_mix_c1(
 {
     uint sid = tid >> 5;
     uint lane = tid & 31u;
-    uint c = tgid * 4u + sid;
+    uint c0 = (tgid * 4u + sid) * 2u;
+    uint c1 = c0 + 1u;
 
-    // Load m[lane*8 .. lane*8+7] ONCE into registers, reused across all 4 streams!
+    // Load m[lane*8 .. lane*8+7] ONCE into registers, reused across 2 channels x 4 streams = 8 rows!
     device const float4* m4 = (device const float4*)m_in;
     float4 ma = m4[lane * 2u + 0u];
     float4 mb = m4[lane * 2u + 1u];
     float sum_m = ((ma.x + ma.y) + (ma.z + ma.w)) + ((mb.x + mb.y) + (mb.z + mb.w));
     uint grp = lane >> 3; // 0..3
 
-    float x_acc = 0.0f;
-    #pragma unroll
-    for (uint st = 0u; st < 4u; ++st) {
-        ulong r = (ulong)(st * Q4_HIDDEN + c);
-        uint pw = up_w_u32[r * 32ul + (ulong)lane];
-        float2 sb = float2(up_sb2[r * 4ul + (ulong)grp]);
-        float dot_part = fma(sb.x, q4_word_dot(pw, ma, mb), sb.y * sum_m);
-        float g_raw = simd_sum(dot_part);
-        if (lane == 0u) {
-            x_acc += q4_sigmoid(g_raw) * n_in[r];
-        }
-    }
+    ulong r0_0 = (ulong)(0u * Q4_HIDDEN + c0), r1_0 = (ulong)(0u * Q4_HIDDEN + c1);
+    ulong r0_1 = (ulong)(1u * Q4_HIDDEN + c0), r1_1 = (ulong)(1u * Q4_HIDDEN + c1);
+    ulong r0_2 = (ulong)(2u * Q4_HIDDEN + c0), r1_2 = (ulong)(2u * Q4_HIDDEN + c1);
+    ulong r0_3 = (ulong)(3u * Q4_HIDDEN + c0), r1_3 = (ulong)(3u * Q4_HIDDEN + c1);
+
+    // Issue all 8 weight loads in parallel to maximize DRAM MLP!
+    uint pw0_0 = up_w_u32[r0_0 * 32ul + (ulong)lane];
+    uint pw1_0 = up_w_u32[r1_0 * 32ul + (ulong)lane];
+    uint pw0_1 = up_w_u32[r0_1 * 32ul + (ulong)lane];
+    uint pw1_1 = up_w_u32[r1_1 * 32ul + (ulong)lane];
+    uint pw0_2 = up_w_u32[r0_2 * 32ul + (ulong)lane];
+    uint pw1_2 = up_w_u32[r1_2 * 32ul + (ulong)lane];
+    uint pw0_3 = up_w_u32[r0_3 * 32ul + (ulong)lane];
+    uint pw1_3 = up_w_u32[r1_3 * 32ul + (ulong)lane];
+
+    float2 sb0_0 = float2(up_sb2[r0_0 * 4ul + (ulong)grp]);
+    float2 sb1_0 = float2(up_sb2[r1_0 * 4ul + (ulong)grp]);
+    float2 sb0_1 = float2(up_sb2[r0_1 * 4ul + (ulong)grp]);
+    float2 sb1_1 = float2(up_sb2[r1_1 * 4ul + (ulong)grp]);
+    float2 sb0_2 = float2(up_sb2[r0_2 * 4ul + (ulong)grp]);
+    float2 sb1_2 = float2(up_sb2[r1_2 * 4ul + (ulong)grp]);
+    float2 sb0_3 = float2(up_sb2[r0_3 * 4ul + (ulong)grp]);
+    float2 sb1_3 = float2(up_sb2[r1_3 * 4ul + (ulong)grp]);
+
+    float g0_0 = simd_sum(fma(sb0_0.x, q4_word_dot(pw0_0, ma, mb), sb0_0.y * sum_m));
+    float g1_0 = simd_sum(fma(sb1_0.x, q4_word_dot(pw1_0, ma, mb), sb1_0.y * sum_m));
+    float g0_1 = simd_sum(fma(sb0_1.x, q4_word_dot(pw0_1, ma, mb), sb0_1.y * sum_m));
+    float g1_1 = simd_sum(fma(sb1_1.x, q4_word_dot(pw1_1, ma, mb), sb1_1.y * sum_m));
+    float g0_2 = simd_sum(fma(sb0_2.x, q4_word_dot(pw0_2, ma, mb), sb0_2.y * sum_m));
+    float g1_2 = simd_sum(fma(sb1_2.x, q4_word_dot(pw1_2, ma, mb), sb1_2.y * sum_m));
+    float g0_3 = simd_sum(fma(sb0_3.x, q4_word_dot(pw0_3, ma, mb), sb0_3.y * sum_m));
+    float g1_3 = simd_sum(fma(sb1_3.x, q4_word_dot(pw1_3, ma, mb), sb1_3.y * sum_m));
+
     if (lane == 0u) {
-        x_out[c] = x_acc * 0.25f;
+        float x0 = q4_sigmoid(g0_0) * n_in[r0_0] + q4_sigmoid(g0_1) * n_in[r0_1]
+                 + q4_sigmoid(g0_2) * n_in[r0_2] + q4_sigmoid(g0_3) * n_in[r0_3];
+        float x1 = q4_sigmoid(g1_0) * n_in[r1_0] + q4_sigmoid(g1_1) * n_in[r1_1]
+                 + q4_sigmoid(g1_2) * n_in[r1_2] + q4_sigmoid(g1_3) * n_in[r1_3];
+        x_out[c0] = x0 * 0.25f;
+        x_out[c1] = x1 * 0.25f;
     }
 }
 

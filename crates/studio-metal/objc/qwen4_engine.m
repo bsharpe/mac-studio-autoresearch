@@ -1384,7 +1384,7 @@ static void encode_q4_hc_c1(
     [h.argTable setAddress:h.hcInjectWBuf.gpuAddress atIndex:6];
     [h.argTable setAddress:dp_a atIndex:7];
     [enc setArgumentTable:h.argTable];
-    [enc dispatchThreadgroups:MTLSizeMake((out_rows + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(out_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     q4_barrier(enc);
 
     [enc setComputePipelineState:h.psoHcUpMixC1];
@@ -1394,7 +1394,7 @@ static void encode_q4_hc_c1(
     [h.argTable setAddress:h.hcNormBuf.gpuAddress atIndex:3];
     [h.argTable setAddress:h.xBuf.gpuAddress atIndex:4];
     [enc setArgumentTable:h.argTable];
-    [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN_DIM / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN_DIM / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     q4_barrier(enc);
 }
 
