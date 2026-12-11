@@ -1585,16 +1585,23 @@ static int run_q4_token_impl(
             [enc dispatchThreadgroups:MTLSizeMake(32, 8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             q4_barrier(enc);
 
-            // 4. Fused Gated-RMSNorm(sigmoid(z)) + out_proj [2048, 4096] + 4-stream HC scatter!
-            [enc setComputePipelineState:h.psoLinOutGatedHcC1];
+            // 4. Separate 32-TG Gated-RMSNorm(sigmoid(z)) in-place on attnOutBuf (4,096 sigmoids once vs 4.19M!)
+            //    followed by unit-stride o_proj [2048, 4096] + 4-stream HC scatter!
+            [enc setComputePipelineState:h.psoBatchDeltaGatedRms];
+            [h.argTable setAddress:h.attnOutBuf.gpuAddress atIndex:0];
+            [h.argTable setAddress:h.qkvBuf.gpuAddress atIndex:1];
+            [h.argTable setAddress:L->lin_norm_weight atIndex:2];
+            [h.argTable setAddress:dnp_a atIndex:3];
+            [enc setArgumentTable:h.argTable];
+            [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            q4_barrier(enc);
+
+            [enc setComputePipelineState:h.psoOProjHcC1];
             [h.argTable setAddress:L->lin_out_proj.weight atIndex:0];
             [h.argTable setAddress:L->lin_out_proj.scales atIndex:1];
             [h.argTable setAddress:h.attnOutBuf.gpuAddress atIndex:2];
-            [h.argTable setAddress:h.qkvBuf.gpuAddress + 8192ul * sizeof(float) atIndex:3];
-            [h.argTable setAddress:L->lin_norm_weight atIndex:4];
-            [h.argTable setAddress:h.hcInjectWBuf.gpuAddress atIndex:5];
-            [h.argTable setAddress:h.h4Buf.gpuAddress atIndex:6];
-            [h.argTable setAddress:dnp_a atIndex:7];
+            [h.argTable setAddress:h.hcInjectWBuf.gpuAddress atIndex:3];
+            [h.argTable setAddress:h.h4Buf.gpuAddress atIndex:4];
             [enc setArgumentTable:h.argTable];
             [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN_DIM / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             q4_barrier(enc);
