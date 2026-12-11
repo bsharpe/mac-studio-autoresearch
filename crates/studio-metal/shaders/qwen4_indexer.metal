@@ -246,8 +246,9 @@ kernel void q4_batch_indexer_pool_blocks(
 
 // ----------------------------------------------------------------------------
 // 2. Exact FP32 Indexer Block Scoring over BF16 Cached Keys/Queries (NO -ffast-math!)
+//    Each simdgroup processes 1 full KV page = 4 contiguous blocks (reusing Q in regs + 1 PT lookup!).
 //    score[b] = (sum_{h=0..3} max(0.0f, dot_f32(q[h], k_pool[b]))) / sqrt(128.0f)
-//    Dispatch: grid = (ceil(max_blocks / 4), batch_size, 1), threadsPerThreadgroup = 128.
+//    Dispatch: grid = (ceil(max_blocks / 16), batch_size, 1), threadsPerThreadgroup = 128.
 // ----------------------------------------------------------------------------
 struct Q4IndexerScoreParams {
     uint score_stride;       // stride between batch rows in `out_scores`
@@ -274,18 +275,17 @@ kernel void q4_indexer_score_blocks(
 
     uint sid = tid >> 5;
     uint lane = tid & 31u;
-    uint blk = tgid.x * 4u + sid;
+    uint page_idx = tgid.x * 4u + sid;
+    uint blk0 = page_idx << 2;
     uint n_blks = num_blocks_per_tok[b_tok];
-    if (blk >= n_blks) return;
+    if (blk0 >= n_blks) return;
 
     uint seq_id = seq_ids[b_tok];
     device const uint* pt = page_tables + (ulong)seq_id * (ulong)p.page_table_stride;
-    uint phys_page = pt[blk >> 2];
-    ulong phys_blk = ((ulong)phys_page << 2) | (ulong)(blk & 3u);
+    uint phys_page = pt[page_idx];
+    ulong phys_blk0 = (ulong)phys_page << 2;
     ulong max_blocks = (ulong)(p.max_seq_len >> 2);
     ulong pool_layer_base = (ulong)p.full_layer_idx * max_blocks * (ulong)Q4_IDX_DIM;
-
-    float4 k4 = float4(*(device const bfloat4*)(idx_pool_k_cache + pool_layer_base + phys_blk * (ulong)Q4_IDX_DIM + lane * 4u));
 
     device const bfloat* q_base = idx_q_rot + (ulong)b_tok * (ulong)(Q4_IDX_HEADS * Q4_IDX_DIM);
     float4 q0 = float4(*(device const bfloat4*)(q_base + 0ul * (ulong)Q4_IDX_DIM + lane * 4u));
@@ -293,22 +293,30 @@ kernel void q4_indexer_score_blocks(
     float4 q2 = float4(*(device const bfloat4*)(q_base + 2ul * (ulong)Q4_IDX_DIM + lane * 4u));
     float4 q3 = float4(*(device const bfloat4*)(q_base + 3ul * (ulong)Q4_IDX_DIM + lane * 4u));
 
-    float d0 = simd_sum((q0.x * k4.x + q0.y * k4.y) + (q0.z * k4.z + q0.w * k4.w));
-    float d1 = simd_sum((q1.x * k4.x + q1.y * k4.y) + (q1.z * k4.z + q1.w * k4.w));
-    float d2 = simd_sum((q2.x * k4.x + q2.y * k4.y) + (q2.z * k4.z + q2.w * k4.w));
-    float d3 = simd_sum((q3.x * k4.x + q3.y * k4.y) + (q3.z * k4.z + q3.w * k4.w));
+    device const bfloat* k_page_base = idx_pool_k_cache + pool_layer_base + phys_blk0 * (ulong)Q4_IDX_DIM + lane * 4u;
+    device float* score_row = out_scores + (ulong)b_tok * (ulong)p.score_stride;
 
-    if (lane == 0u) {
-        float s = (max(0.0f, d0) + max(0.0f, d1)) + (max(0.0f, d2) + max(0.0f, d3));
-        out_scores[(ulong)b_tok * (ulong)p.score_stride + (ulong)blk] = s * p.inv_sqrt_dim;
+    #pragma unroll
+    for (uint sub = 0u; sub < 4u; ++sub) {
+        uint blk = blk0 + sub;
+        if (blk >= n_blks) break;
+        float4 k4 = float4(*(device const bfloat4*)(k_page_base + (ulong)sub * (ulong)Q4_IDX_DIM));
+        float d0 = simd_sum((q0.x * k4.x + q0.y * k4.y) + (q0.z * k4.z + q0.w * k4.w));
+        float d1 = simd_sum((q1.x * k4.x + q1.y * k4.y) + (q1.z * k4.z + q1.w * k4.w));
+        float d2 = simd_sum((q2.x * k4.x + q2.y * k4.y) + (q2.z * k4.z + q2.w * k4.w));
+        float d3 = simd_sum((q3.x * k4.x + q3.y * k4.y) + (q3.z * k4.z + q3.w * k4.w));
+        if (lane == 0u) {
+            float s = (max(0.0f, d0) + max(0.0f, d1)) + (max(0.0f, d2) + max(0.0f, d3));
+            score_row[blk] = s * p.inv_sqrt_dim;
+        }
     }
 }
 
 // ----------------------------------------------------------------------------
 // 3. Exact Deterministic Top-512 Radix Selection (NO -ffast-math!)
-//    Emits exact top-512 block IDs in strictly ascending block-ID order (matching qsa_kernel.py:307)
-//    with deterministic lowest-index-first tie-breaking.
-//    Dispatch: grid = (batch_size, 1, 1), threadsPerThreadgroup = 256.
+//    3-pass (11+11+10 bit) parallel reverse-scan radix + 1-barrier/512 double-buffered emit!
+//    Emits exact top-512 block IDs in strictly ascending block-ID order with lowest-index tie-break.
+//    Dispatch: grid = (batch_size, 1, 1), threadsPerThreadgroup = 512.
 // ----------------------------------------------------------------------------
 inline uint float_to_sortable_u32(float f) {
     uint bits = as_type<uint>(f);
@@ -334,7 +342,7 @@ kernel void q4_indexer_topk_select(
     device uint* dst = out_selected_blocks + (ulong)b_tok * (ulong)k;
 
     if (n <= k) {
-        for (uint i = tid; i < n; i += 256u) {
+        for (uint i = tid; i < n; i += 512u) {
             dst[i] = i;
         }
         return;
@@ -342,13 +350,14 @@ kernel void q4_indexer_topk_select(
 
     device const float* row_scores = scores + (ulong)b_tok * (ulong)p.score_stride;
 
-    threadgroup atomic_uint hist[256];
+    threadgroup atomic_uint hist[2048]; // 8.0 KiB
+    threadgroup uint tg_sg_sum[16];     // 64 B
+    threadgroup uint tg_chunk[2][16];   // 128 B (double-buffered for 1 barrier/512!)
     threadgroup uint shared_prefix;
     threadgroup uint shared_rem;
-    threadgroup uint tg_chunk_eq[8];
-    threadgroup uint tg_chunk_take[8];
-    threadgroup uint tg_base_out;
-    threadgroup uint tg_base_eq;
+
+    uint sid = tid >> 5;   // 0..15
+    uint lane = tid & 31u; // 0..31
 
     if (tid == 0u) {
         shared_prefix = 0u;
@@ -356,33 +365,61 @@ kernel void q4_indexer_topk_select(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint pass = 0u; pass < 4u; ++pass) {
-        uint shift = 24u - pass * 8u;
-        uint prefix_mask = (pass == 0u) ? 0u : (~0u << (shift + 8u));
-        uint cur_prefix = shared_prefix;
+    // 3 radix passes: 11 bits (31..21), 11 bits (20..10), 10 bits (9..0)
+    const uint shifts[3]       = { 21u, 10u, 0u };
+    const uint num_buckets[3]  = { 2048u, 2048u, 1024u };
+    const uint bucket_masks[3] = { 0x7FFu, 0x7FFu, 0x3FFu };
+    const uint pref_masks[3]   = { 0u, 0xFFE00000u, 0xFFFFFC00u };
 
-        atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+    for (uint pass = 0u; pass < 3u; ++pass) {
+        uint shift = shifts[pass];
+        uint nb = num_buckets[pass];
+        uint bmask = bucket_masks[pass];
+        uint prefix_mask = pref_masks[pass];
+        uint cur_prefix = shared_prefix;
+        uint rem = shared_rem;
+
+        for (uint b = tid; b < nb; b += 512u) {
+            atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (uint i = tid; i < n; i += 256u) {
+        for (uint i = tid; i < n; i += 512u) {
             uint key = float_to_sortable_u32(row_scores[i]);
             if ((key & prefix_mask) == cur_prefix) {
-                uint bucket = (key >> shift) & 0xFFu;
+                uint bucket = (key >> shift) & bmask;
                 atomic_fetch_add_explicit(&hist[bucket], 1u, memory_order_relaxed);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (tid == 0u) {
-            uint rem = shared_rem;
-            uint chosen_b = 0u;
-            uint acc = 0u;
-            for (int b = 255; b >= 0; --b) {
-                uint c = atomic_load_explicit(&hist[b], memory_order_relaxed);
+        // Parallel 512-thread reverse prefix scan over `nb` buckets (zero serial tid==0 loop!)
+        uint bpt = nb >> 9; // 4 for pass 0/1, 2 for pass 2
+        uint rev_base = nb - 1u - tid * bpt;
+        uint c0 = atomic_load_explicit(&hist[rev_base - 0u], memory_order_relaxed);
+        uint c1 = atomic_load_explicit(&hist[rev_base - 1u], memory_order_relaxed);
+        uint c2 = (bpt > 2u) ? atomic_load_explicit(&hist[rev_base - 2u], memory_order_relaxed) : 0u;
+        uint c3 = (bpt > 2u) ? atomic_load_explicit(&hist[rev_base - 3u], memory_order_relaxed) : 0u;
+        uint local_sum = (c0 + c1) + (c2 + c3);
+
+        uint sg_excl = simd_prefix_exclusive_sum(local_sum);
+        if (lane == 31u) tg_sg_sum[sid] = sg_excl + local_sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint sg_off = 0u;
+        for (uint s = 0u; s < sid; ++s) {
+            sg_off += tg_sg_sum[s];
+        }
+        uint my_start = sg_off + sg_excl;
+        uint my_end = my_start + local_sum;
+
+        if (my_start < rem && my_end >= rem) {
+            uint acc = my_start;
+            for (uint j = 0u; j < bpt; ++j) {
+                uint c = (j == 0u) ? c0 : (j == 1u) ? c1 : (j == 2u) ? c2 : c3;
                 if (acc + c >= rem) {
-                    chosen_b = uint(b);
                     shared_rem = rem - acc;
-                    shared_prefix = cur_prefix | (chosen_b << shift);
+                    shared_prefix = cur_prefix | ((rev_base - j) << shift);
                     break;
                 }
                 acc += c;
@@ -392,18 +429,11 @@ kernel void q4_indexer_topk_select(
     }
 
     uint thresh_key = shared_prefix;
-    uint need_eq = shared_rem;
+    uint cur_rem_eq = shared_rem;
+    uint cur_base_out = 0u;
 
-    if (tid == 0u) {
-        tg_base_out = 0u;
-        tg_base_eq = 0u;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint sid = tid >> 5;
-    uint lane = tid & 31u;
-
-    for (uint chunk = 0u; chunk < n; chunk += 256u) {
+    // 1-barrier-per-512 double-buffered deterministic ascending-order emit pass
+    for (uint chunk = 0u, buf_idx = 0u; chunk < n; chunk += 512u, buf_idx ^= 1u) {
         uint idx = chunk + tid;
         uint is_gt = 0u;
         uint is_eq = 0u;
@@ -413,52 +443,37 @@ kernel void q4_indexer_topk_select(
             is_eq = (key == thresh_key) ? 1u : 0u;
         }
 
-        uint sg_eq_excl = simd_prefix_exclusive_sum(is_eq);
+        uint packed = (is_gt << 16) | is_eq;
+        uint sg_excl_p = simd_prefix_exclusive_sum(packed);
         if (lane == 31u) {
-            tg_chunk_eq[sid] = sg_eq_excl + is_eq;
+            tg_chunk[buf_idx][sid] = sg_excl_p + packed;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        uint sg_eq_off = 0u;
-        for (uint s = 0u; s < sid; ++s) {
-            sg_eq_off += tg_chunk_eq[s];
+        uint sg_off_p = 0u;
+        uint tot_p = 0u;
+        #pragma unroll
+        for (uint s = 0u; s < 16u; ++s) {
+            uint v = tg_chunk[buf_idx][s];
+            if (s < sid) sg_off_p += v;
+            tot_p += v;
         }
 
-        uint cur_base_eq = tg_base_eq;
-        uint cur_base_out = tg_base_out;
-        uint eq_rank_global = cur_base_eq + sg_eq_off + sg_eq_excl;
-        uint take_eq = (is_eq != 0u && eq_rank_global < need_eq) ? 1u : 0u;
-        uint take = (is_gt != 0u || take_eq != 0u) ? 1u : 0u;
-
-        uint sg_take_excl = simd_prefix_exclusive_sum(take);
-        if (lane == 31u) {
-            tg_chunk_take[sid] = sg_take_excl + take;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        uint sg_take_off = 0u;
-        for (uint s = 0u; s < sid; ++s) {
-            sg_take_off += tg_chunk_take[s];
-        }
-
-        if (take != 0u) {
-            uint out_pos = cur_base_out + sg_take_off + sg_take_excl;
+        uint gt_before = (sg_off_p >> 16) + (sg_excl_p >> 16);
+        uint eq_before = (sg_off_p & 0xFFFFu) + (sg_excl_p & 0xFFFFu);
+        bool take_eq = (is_eq != 0u) && (eq_before < cur_rem_eq);
+        if (is_gt != 0u || take_eq) {
+            uint out_pos = cur_base_out + gt_before + min(eq_before, cur_rem_eq);
             if (out_pos < k) {
                 dst[out_pos] = idx;
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (tid == 0u) {
-            uint chunk_taken = 0u;
-            uint chunk_eqs = 0u;
-            for (uint s = 0u; s < 8u; ++s) {
-                chunk_taken += tg_chunk_take[s];
-                chunk_eqs += tg_chunk_eq[s];
-            }
-            tg_base_out = cur_base_out + chunk_taken;
-            tg_base_eq = cur_base_eq + chunk_eqs;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint tot_gt = tot_p >> 16;
+        uint tot_eq = tot_p & 0xFFFFu;
+        uint used_eq = min(tot_eq, cur_rem_eq);
+        cur_base_out += tot_gt + used_eq;
+        cur_rem_eq -= used_eq;
+        if (cur_base_out >= k) break;
     }
 }

@@ -1659,7 +1659,7 @@ static int run_q4_token_impl(
                 [h.argTable setAddress:h.idxScoresBuf.gpuAddress atIndex:5];
                 [h.argTable setAddress:isp_a atIndex:6];
                 [enc setArgumentTable:h.argTable];
-                [enc dispatchThreadgroups:MTLSizeMake((complete_4blks + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((complete_4blks + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 q4_barrier(enc);
 
                 Q4TopkSelectParams tsp = { num_idx_blocks_stride, Q4_INDEXER_TOP_BLOCKS };
@@ -1671,7 +1671,7 @@ static int run_q4_token_impl(
                 [h.argTable setAddress:sel_dst atIndex:2];
                 [h.argTable setAddress:tsp_a atIndex:3];
                 [enc setArgumentTable:h.argTable];
-                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
                 q4_barrier(enc);
             }
             if (do_profile) { ts_idx_k[fi][1] = ts_idx; TS_MARK(); }
@@ -2428,7 +2428,7 @@ static int run_q4_batch_impl(
                     [h.argTable setAddress:h.batchIdxScoresBuf.gpuAddress atIndex:5];
                     [h.argTable setAddress:isp_a atIndex:6];
                     [enc setArgumentTable:h.argTable];
-                    [enc dispatchThreadgroups:MTLSizeMake((max_complete_4blks + 3u) / 4u, nb, 1)
+                    [enc dispatchThreadgroups:MTLSizeMake((max_complete_4blks + 15u) / 16u, nb, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     q4_barrier(enc);
 
@@ -2440,7 +2440,7 @@ static int run_q4_batch_impl(
                     [h.argTable setAddress:h.batchIdxSelBlksBuf.gpuAddress + (uint64_t)b0 * Q4_INDEXER_TOP_BLOCKS * sizeof(uint32_t) atIndex:2];
                     [h.argTable setAddress:tsp_a atIndex:3];
                     [enc setArgumentTable:h.argTable];
-                    [enc dispatchThreadgroups:MTLSizeMake(nb, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(nb, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
                     q4_barrier(enc);
                 }
             }
@@ -3050,7 +3050,7 @@ int studio_qwen4_test_hyper_connection(
         [ctx.argTable setAddress:injBuf.gpuAddress atIndex:6];
         [ctx.argTable setAddress:uBuf.gpuAddress atIndex:7];
         [enc setArgumentTable:ctx.argTable];
-        [enc dispatchThreadgroups:MTLSizeMake(65, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(Q4_HC_DOWN_ROWS, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         q4_barrier(enc);
 
         [enc setComputePipelineState:psoUp];
@@ -3060,7 +3060,7 @@ int studio_qwen4_test_hyper_connection(
         [ctx.argTable setAddress:nOutBuf.gpuAddress atIndex:3];
         [ctx.argTable setAddress:xOutBuf.gpuAddress atIndex:4];
         [enc setArgumentTable:ctx.argTable];
-        [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN_DIM / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN_DIM / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         [enc endEncoding];
         [ctx.cb endCommandBuffer];
 
@@ -3459,7 +3459,7 @@ int studio_qwen4_test_indexer_topk512(
         [ctx.argTable setAddress:scoresBuf.gpuAddress atIndex:5];
         [ctx.argTable setAddress:isp_a atIndex:6];
         [enc setArgumentTable:ctx.argTable];
-        [enc dispatchThreadgroups:MTLSizeMake((num_blocks + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake((num_blocks + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         q4_barrier(enc);
 
         [enc setComputePipelineState:psoTopk];
@@ -3468,7 +3468,7 @@ int studio_qwen4_test_indexer_topk512(
         [ctx.argTable setAddress:selBuf.gpuAddress atIndex:2];
         [ctx.argTable setAddress:tsp_a atIndex:3];
         [enc setArgumentTable:ctx.argTable];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
         [enc endEncoding];
         [ctx.cb endCommandBuffer];
 
