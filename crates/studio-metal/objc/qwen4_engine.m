@@ -363,6 +363,7 @@ typedef struct {
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchGemmSk4;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchGemmN32;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchGemmN64;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoBatchGemmM64N64;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchGatherRows;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoArgmaxStage1;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoArgmaxStage2;
@@ -802,9 +803,9 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
             }
         }
 
-        // Compile all 53 Qwen4 PSOs in parallel using plain newComputePipelineStateWithFunction (Rule #5!)
-        static const NSUInteger kNumPsos = 53;
-        static NSString * const kPsoNames[53] = {
+        // Compile all 54 Qwen4 PSOs in parallel using plain newComputePipelineStateWithFunction (Rule #5!)
+        static const NSUInteger kNumPsos = 54;
+        static NSString * const kPsoNames[54] = {
             @"q4_embed_tile4_q4",
             @"q4_batch_embed_tile4_q4",
             @"q4_hc_norm_down_c1",
@@ -852,6 +853,7 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
             @"q4_batch_gemm_q4_sgmm_m8_n8_sk4",
             @"q4_batch_gemm_q4_sgmm_n32",
             @"q4_batch_gemm_q4_sgmm_n64",
+            @"q4_batch_gemm_q4_sgmm_m64_n64",
             @"q4_batch_gather_rows",
             @"q4_argmax_stage1",
             @"q4_argmax_stage2",
@@ -859,7 +861,7 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
             @"q4_zero_f32_buf",
             @"q4_copy_f32_buf",
         };
-        void *raw_psos[53] = { NULL };
+        void *raw_psos[54] = { NULL };
         void **p_raw = raw_psos;
         __block NSString *first_pso_err = nil;
         dispatch_apply(kNumPsos, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
@@ -1107,6 +1109,7 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
         h.psoBatchGemmSk4 = psos[pi++];
         h.psoBatchGemmN32 = psos[pi++];
         h.psoBatchGemmN64 = psos[pi++];
+        h.psoBatchGemmM64N64 = psos[pi++];
         h.psoBatchGatherRows = psos[pi++];
         h.psoArgmaxStage1 = psos[pi++];
         h.psoArgmaxStage2 = psos[pi++];
@@ -2070,14 +2073,20 @@ static void encode_q4_batch_gemm(
         [enc setArgumentTable:h.argTable];
         [enc dispatchThreadgroups:MTLSizeMake((out_rows + 7u) / 8u, (batch_size + 7u) / 8u, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    } else if (batch_size < 256u) {
-        // Empirical Rule #2: BN=32 for B<256 (64 row tiles for 2048 -> saturates 40 cores!)
+    } else if ((batch_size >= 256u && out_rows >= 1024u) || (batch_size >= 128u && out_rows >= 4096u)) {
+        // Pure-FP32 BM=64 BN=64 BK=16 (10.0 KiB SRAM, 3 TGs/core): 2x fewer dequants & barriers, 4x fewer sb2 loads!
+        [enc setComputePipelineState:h.psoBatchGemmM64N64];
+        [enc setArgumentTable:h.argTable];
+        [enc dispatchThreadgroups:MTLSizeMake((out_rows + 63u) / 64u, (batch_size + 63u) / 64u, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else if (batch_size < 128u || out_rows < 1024u) {
+        // Empirical Rule #2: BN=32 for smaller B or narrow out_rows (e.g., HC mix_down 260 rows -> 9 row tiles!)
         [enc setComputePipelineState:h.psoBatchGemmN32];
         [enc setArgumentTable:h.argTable];
         [enc dispatchThreadgroups:MTLSizeMake((out_rows + 31u) / 32u, (batch_size + 31u) / 32u, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else {
-        // Empirical Rules #1 & #2: BN=64 BK=32 (7.5 KiB SRAM) for B>=256!
+        // Empirical Rules #1 & #2: BM=32 BN=64 BK=16 (7.5 KiB SRAM) for 128<=B<256 & out_rows>=1024!
         [enc setComputePipelineState:h.psoBatchGemmN64];
         [enc setArgumentTable:h.argTable];
         [enc dispatchThreadgroups:MTLSizeMake((out_rows + 63u) / 64u, (batch_size + 31u) / 32u, 1)

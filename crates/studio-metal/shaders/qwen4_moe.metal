@@ -3485,6 +3485,157 @@ kernel void q4_batch_gemm_q4_sgmm_n64(
     #undef ST_N64
 }
 
+// F4d. High-Arithmetic-Intensity Pure-FP32 Prefill SGMM (BM=64, BN=64, BK=16 -> 10.0 KiB SRAM, 3 TGs/core!)
+//      2x fewer 4-bit weight dequants & TG barriers vs n64, 4x fewer sb2 loads (hoisted per 64-elem group),
+//      4x4 = 16 simdgroup_float8x8 accumulators/SG (32 regs, zero spills!).
+//      Grid: (ceil(out_rows / 64), ceil(B / 64), 1), threadsPerThreadgroup = 128.
+kernel void q4_batch_gemm_q4_sgmm_m64_n64(
+    device const uint* weights_u32 [[buffer(0)]],
+    device const bfloat2* sb2 [[buffer(1)]],
+    device const float* x [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    device const float* inject_w [[buffer(4)]],
+    constant Q4BatchGemmParams& params [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    uint row_base = tgid.x * 64u;
+    uint b_base = tgid.y * 64u;
+    if (row_base >= params.out_rows || b_base >= params.batch_size) return;
+
+    uint sid = tid >> 5;
+    uint sg_m = (sid >> 1) * 32u;
+    uint sg_n = (sid & 1u) * 32u;
+
+    threadgroup float As[64][20]; // 5.0 KiB
+    threadgroup float Bs[64][20]; // 5.0 KiB -> 10.0 KiB total (3 TGs/core = 12 SGs/core on M4 Max!)
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc02 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc03 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc12 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc20 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc21 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc22 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc23 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc30 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc31 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc32 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc33 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    uint am0 = tid >> 2;          // 0..31
+    uint a_col = (tid & 3u) << 2; // 0, 4, 8, 12
+    uint wn = tid >> 1;           // 0..63
+    uint wk = tid & 1u;           // 0..1
+    uint bk = wk << 3;            // 0, 8
+    uint gr = min(row_base + wn, params.out_rows - 1u);
+    uint u32_per_row = params.in_cols >> 3;
+    uint num_groups = params.in_cols >> 6;
+    bool a_ok0 = (b_base + am0 < params.batch_size);
+    bool a_ok1 = (b_base + am0 + 32u < params.batch_size);
+    device const float* x_row0 = x + (ulong)(a_ok0 ? (b_base + am0) : 0u) * (ulong)params.in_cols;
+    device const float* x_row1 = x + (ulong)(a_ok1 ? (b_base + am0 + 32u) : 0u) * (ulong)params.in_cols;
+    device const uint* w_ptr = weights_u32 + (ulong)gr * (ulong)u32_per_row + (ulong)wk;
+    device const bfloat2* sb_ptr = sb2 + (ulong)gr * (ulong)num_groups;
+
+    for (uint k_grp = 0u; k_grp < num_groups; ++k_grp) {
+        float2 sb0 = float2(sb_ptr[k_grp]);
+        float s = sb0.x, bi = sb0.y;
+        uint k_grp_base = k_grp << 6;
+
+        #pragma unroll
+        for (uint k_sub = 0u; k_sub < 64u; k_sub += 16u) {
+            uint k_base = k_grp_base + k_sub;
+            *(threadgroup float4*)(&As[am0][a_col])       = a_ok0 ? *(device const float4*)(x_row0 + k_base + a_col) : float4(0.0f);
+            *(threadgroup float4*)(&As[am0 + 32u][a_col]) = a_ok1 ? *(device const float4*)(x_row1 + k_base + a_col) : float4(0.0f);
+
+            uint p0 = *w_ptr; w_ptr += 2u;
+            *(threadgroup float4*)(&Bs[wn][bk + 0u]) = fma(float4(float((p0>>0)&15u), float((p0>>4)&15u), float((p0>>8)&15u), float((p0>>12)&15u)), s, bi);
+            *(threadgroup float4*)(&Bs[wn][bk + 4u]) = fma(float4(float((p0>>16)&15u), float((p0>>20)&15u), float((p0>>24)&15u), float((p0>>28)&15u)), s, bi);
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint ks = 0u; ks < 16u; ks += 8u) {
+                simdgroup_float8x8 a0, a1, a2, a3, b0, b1, b2, b3;
+                simdgroup_load(a0, &As[sg_m +  0u][ks], 20, ulong2(0, 0), false);
+                simdgroup_load(a1, &As[sg_m +  8u][ks], 20, ulong2(0, 0), false);
+                simdgroup_load(a2, &As[sg_m + 16u][ks], 20, ulong2(0, 0), false);
+                simdgroup_load(a3, &As[sg_m + 24u][ks], 20, ulong2(0, 0), false);
+                simdgroup_load(b0, &Bs[sg_n +  0u][ks], 20, ulong2(0, 0), true);
+                simdgroup_load(b1, &Bs[sg_n +  8u][ks], 20, ulong2(0, 0), true);
+                simdgroup_load(b2, &Bs[sg_n + 16u][ks], 20, ulong2(0, 0), true);
+                simdgroup_load(b3, &Bs[sg_n + 24u][ks], 20, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+                simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+                simdgroup_multiply_accumulate(acc02, a0, b2, acc02);
+                simdgroup_multiply_accumulate(acc03, a0, b3, acc03);
+                simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+                simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+                simdgroup_multiply_accumulate(acc12, a1, b2, acc12);
+                simdgroup_multiply_accumulate(acc13, a1, b3, acc13);
+                simdgroup_multiply_accumulate(acc20, a2, b0, acc20);
+                simdgroup_multiply_accumulate(acc21, a2, b1, acc21);
+                simdgroup_multiply_accumulate(acc22, a2, b2, acc22);
+                simdgroup_multiply_accumulate(acc23, a2, b3, acc23);
+                simdgroup_multiply_accumulate(acc30, a3, b0, acc30);
+                simdgroup_multiply_accumulate(acc31, a3, b1, acc31);
+                simdgroup_multiply_accumulate(acc32, a3, b2, acc32);
+                simdgroup_multiply_accumulate(acc33, a3, b3, acc33);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    uint lane = tid & 31u;
+    uint r_lane = ((lane >> 1) & 3u) | ((lane >> 2) & 4u);
+    uint c_lane = ((lane & 1u) << 1) | ((lane >> 1) & 4u);
+
+    #define ST_M64_HC(am, rn_o) do { \
+        uint _gn = row_base + sg_n + (rn_o) + c_lane; \
+        float _v0 = (am).thread_elements()[0], _v1 = (am).thread_elements()[1]; \
+        if (_gn < params.out_rows) { \
+            _hr[0u*2048u+_gn] += _w0*_v0; _hr[1u*2048u+_gn] += _w1*_v0; \
+            _hr[2u*2048u+_gn] += _w2*_v0; _hr[3u*2048u+_gn] += _w3*_v0; \
+        } \
+        if (_gn + 1u < params.out_rows) { \
+            _hr[0u*2048u+_gn+1u] += _w0*_v1; _hr[1u*2048u+_gn+1u] += _w1*_v1; \
+            _hr[2u*2048u+_gn+1u] += _w2*_v1; _hr[3u*2048u+_gn+1u] += _w3*_v1; \
+        } \
+    } while (0)
+    #define ST_M64_Y(am, rn_o) do { \
+        uint _gn = row_base + sg_n + (rn_o) + c_lane; \
+        float _v0 = (am).thread_elements()[0], _v1 = (am).thread_elements()[1]; \
+        if (_gn < params.out_rows) y[_yb + _gn] = _v0; \
+        if (_gn + 1u < params.out_rows) y[_yb + _gn + 1u] = _v1; \
+    } while (0)
+    #define ST_M64_ROW(rm_o, a_0, a_1, a_2, a_3) do { \
+        uint _gm = b_base + sg_m + (rm_o) + r_lane; \
+        if (_gm < params.batch_size) { \
+            if (params.hc_scatter != 0u) { \
+                device const float* _iw = inject_w + (ulong)_gm * 4ul; \
+                float _w0 = _iw[0], _w1 = _iw[1], _w2 = _iw[2], _w3 = _iw[3]; \
+                device float* _hr = y + (ulong)_gm * 8192ul; \
+                ST_M64_HC(a_0, 0u); ST_M64_HC(a_1, 8u); ST_M64_HC(a_2, 16u); ST_M64_HC(a_3, 24u); \
+            } else { \
+                ulong _yb = (ulong)_gm * (ulong)params.y_stride; \
+                ST_M64_Y(a_0, 0u); ST_M64_Y(a_1, 8u); ST_M64_Y(a_2, 16u); ST_M64_Y(a_3, 24u); \
+            } \
+        } \
+    } while (0)
+    ST_M64_ROW( 0u, acc00, acc01, acc02, acc03);
+    ST_M64_ROW( 8u, acc10, acc11, acc12, acc13);
+    ST_M64_ROW(16u, acc20, acc21, acc22, acc23);
+    ST_M64_ROW(24u, acc30, acc31, acc32, acc33);
+    #undef ST_M64_ROW
+    #undef ST_M64_Y
+    #undef ST_M64_HC
+}
+
 // F5. Batched Gather Final Token Hidden States for lm_head (only logit_indices!)
 //     Grid: (num_logit_tokens, 1, 1), threadsPerThreadgroup = 256.
 kernel void q4_batch_gather_rows(
