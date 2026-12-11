@@ -194,12 +194,18 @@ typedef struct {
 @property (nonatomic, strong) id<MTLDevice> device;
 @property (nonatomic, strong) id<MTL4CommandQueue> queue;
 @property (nonatomic, strong) id<MTL4CommandAllocator> allocator;
+@property (nonatomic, strong) id<MTL4CommandAllocator> allocator1;
 @property (nonatomic, strong) id<MTL4CommandBuffer> commandBuffer;
+@property (nonatomic, strong) id<MTL4CommandBuffer> commandBuffer1;
+@property (nonatomic, strong) id<MTL4CommandBuffer> commandBufferL0;
+@property (nonatomic, strong) id<MTL4CommandBuffer> commandBufferL0_1;
 @property (nonatomic, strong) id<MTL4ArgumentTable> argTable;
 @property (nonatomic, strong) id<MTL4CounterHeap> counterHeap;
 @property (nonatomic, strong) id<MTLResidencySet> residencySet;
 @property (nonatomic, strong) id<MTLSharedEvent> sharedEvent;
 @property (nonatomic, assign) uint64_t nextEventValue;
+@property (nonatomic, strong) id<MTLSharedEvent> pleReadyEvent;
+@property (nonatomic, assign) uint64_t nextPleEventValue;
 @property (nonatomic, strong) id<MTLLibrary> library;
 
 @property (nonatomic, strong) id<MTLBuffer> weightArenaBuf;
@@ -232,6 +238,7 @@ typedef struct {
 @property (nonatomic, strong) id<MTLBuffer> hcInjectWBuf;       // [4] f32
 @property (nonatomic, strong) id<MTLBuffer> xBuf;               // [2048] f32
 @property (nonatomic, strong) id<MTLBuffer> pleEmbedBuf;        // [2048] f32
+@property (nonatomic, strong) id<MTLBuffer> pleEmbedBuf1;       // [2048] f32 (slot 1)
 @property (nonatomic, strong) id<MTLBuffer> pleKvBuf;           // [10240] f32
 @property (nonatomic, strong) id<MTLBuffer> qkvBuf;             // [12352] f32 (shared by lin qkvzab & full qkv_idx)
 @property (nonatomic, strong) id<MTLBuffer> linQkvReadyBuf;     // [8192] f32
@@ -252,17 +259,23 @@ typedef struct {
 @property (nonatomic, strong) id<MTLBuffer> argmaxPvBuf;        // [32] f32
 @property (nonatomic, strong) id<MTLBuffer> argmaxPiBuf;        // [32] u32
 @property (nonatomic, strong) id<MTLBuffer> argmaxOutBuf;       // [1] u32
+@property (nonatomic, strong) id<MTLBuffer> argmaxOutBuf1;      // [1] u32 (slot 1)
+@property (nonatomic, strong) id<MTLBuffer> tokIdBuf;           // [1] u32 (slot 0)
+@property (nonatomic, strong) id<MTLBuffer> tokIdBuf1;          // [1] u32 (slot 1)
 @property (nonatomic, strong) id<MTLBuffer> traceBuf;           // [8 * 2048] f32
 @property (nonatomic, strong) id<MTLBuffer> ropeInvFreqBuf;     // [32] f32
 @property (nonatomic, strong) id<MTLBuffer> identityPageTableBuf;// [num_pages] u32
 @property (nonatomic, strong) id<MTLBuffer> customPageTableBuf; // [num_pages] u32
 @property (nonatomic, strong) id<MTLBuffer> c1PosBuf;           // [1] u32
+@property (nonatomic, strong) id<MTLBuffer> c1PosBuf1;          // [1] u32 (slot 1)
 @property (nonatomic, strong) id<MTLBuffer> c1SeqBuf;           // [1] u32
 @property (nonatomic, strong) id<MTLBuffer> c1NumBlksBuf;       // [1] u32
+@property (nonatomic, strong) id<MTLBuffer> c1NumBlksBuf1;      // [1] u32 (slot 1)
 @property (nonatomic, strong) id<MTLBuffer> splitMBuf;          // [16 * 64] f32
 @property (nonatomic, strong) id<MTLBuffer> splitLBuf;          // [16 * 64] f32
 @property (nonatomic, strong) id<MTLBuffer> splitOBuf;          // [16 * 64 * 256] f32
 @property (nonatomic, strong) id<MTLBuffer> uniformBuf;         // 512 KiB bump ring
+@property (nonatomic, strong) id<MTLBuffer> uniformBuf1;        // 512 KiB bump ring (slot 1)
 
 // Batched Scratch Buffers (B <= 1024, C <= 16)
 @property (nonatomic, strong) id<MTLBuffer> batchTokIdsBuf;     // [1024] u32
@@ -557,9 +570,13 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
 
         id<MTL4CommandQueue> queue = [device newMTL4CommandQueue];
         id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
+        id<MTL4CommandAllocator> allocator1 = [device newCommandAllocator];
         id<MTL4CommandBuffer> cb = [device newCommandBuffer];
-        if (!queue || !allocator || !cb) {
-            q4_set_err(err_buf, err_buf_len, @"Failed to create Metal 4 queue/allocator/commandBuffer");
+        id<MTL4CommandBuffer> cb1 = [device newCommandBuffer];
+        id<MTL4CommandBuffer> cb_l0 = [device newCommandBuffer];
+        id<MTL4CommandBuffer> cb_l0_1 = [device newCommandBuffer];
+        if (!queue || !allocator || !allocator1 || !cb || !cb1 || !cb_l0 || !cb_l0_1) {
+            q4_set_err(err_buf, err_buf_len, @"Failed to create Metal 4 queue/allocators/commandBuffers");
             return NULL;
         }
 
@@ -585,6 +602,7 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
         }
 
         id<MTLSharedEvent> shared_event = [device newSharedEvent];
+        id<MTLSharedEvent> ple_ready_event = [device newSharedEvent];
         dispatch_data_t lib_data = dispatch_data_create(
             metallib_bytes,
             metallib_len,
@@ -919,11 +937,17 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
         h.device = device;
         h.queue = queue;
         h.allocator = allocator;
+        h.allocator1 = allocator1;
         h.commandBuffer = cb;
+        h.commandBuffer1 = cb1;
+        h.commandBufferL0 = cb_l0;
+        h.commandBufferL0_1 = cb_l0_1;
         h.argTable = arg_table;
         h.counterHeap = counter_heap;
         h.sharedEvent = shared_event;
         h.nextEventValue = pack_event_val;
+        h.pleReadyEvent = ple_ready_event;
+        h.nextPleEventValue = 0;
         h.library = lib;
         h.weightArenaBuf = arena_buf;
         h.addrs = *addrs;
@@ -965,6 +989,7 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
         ALLOC_BUF(hcInjectWBuf, Q4_HC_STREAMS * sizeof(float));
         ALLOC_BUF(xBuf, Q4_HIDDEN_DIM * sizeof(float));
         ALLOC_BUF(pleEmbedBuf, Q4_HIDDEN_DIM * sizeof(float));
+        ALLOC_BUF(pleEmbedBuf1, Q4_HIDDEN_DIM * sizeof(float));
         ALLOC_BUF(pleKvBuf, 10240u * sizeof(float));
         ALLOC_BUF(qkvBuf, 12352u * sizeof(float));
         ALLOC_BUF(linQkvReadyBuf, Q4_LIN_QKV_DIM * sizeof(float));
@@ -985,17 +1010,24 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
         ALLOC_BUF(argmaxPvBuf, 32u * sizeof(float));
         ALLOC_BUF(argmaxPiBuf, 32u * sizeof(uint32_t));
         ALLOC_BUF(argmaxOutBuf, sizeof(uint32_t));
+        ALLOC_BUF(argmaxOutBuf1, sizeof(uint32_t));
+        ALLOC_BUF(tokIdBuf, sizeof(uint32_t));
+        ALLOC_BUF(tokIdBuf1, sizeof(uint32_t));
         ALLOC_BUF(traceBuf, Q4_TRACE_SLOTS * Q4_HIDDEN_DIM * sizeof(float));
         ALLOC_BUF(ropeInvFreqBuf, (Q4_ROPE_DIM / 2) * sizeof(float));
         ALLOC_BUF(identityPageTableBuf, (size_t)num_pages * sizeof(uint32_t));
         ALLOC_BUF(customPageTableBuf, (size_t)num_pages * sizeof(uint32_t));
         ALLOC_BUF(c1PosBuf, sizeof(uint32_t));
+        ALLOC_BUF(c1PosBuf1, sizeof(uint32_t));
         ALLOC_BUF(c1SeqBuf, sizeof(uint32_t));
+        *(uint32_t *)h.c1SeqBuf.contents = 0u;
         ALLOC_BUF(c1NumBlksBuf, sizeof(uint32_t));
+        ALLOC_BUF(c1NumBlksBuf1, sizeof(uint32_t));
         ALLOC_BUF(splitMBuf, Q4_FULL_Q_HEADS * 64u * sizeof(float));
         ALLOC_BUF(splitLBuf, Q4_FULL_Q_HEADS * 64u * sizeof(float));
         ALLOC_BUF(splitOBuf, Q4_FULL_Q_HEADS * 64u * Q4_FULL_HEAD_DIM * sizeof(float));
         ALLOC_BUF(uniformBuf, 512u * 1024u);
+        ALLOC_BUF(uniformBuf1, 512u * 1024u);
 
         // Precompute partial RoPE inv_freq[0..31] = theta^(-2*d/64)
         float *inv_f = (float *)h.ropeInvFreqBuf.contents;
@@ -1131,14 +1163,14 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
         NSArray<id<MTLBuffer>> *all_bufs = @[
             h.weightArenaBuf, h.kCacheBuf, h.vCacheBuf, h.idxRawKCacheBuf, h.idxPoolKCacheBuf,
             h.ssmStateBuf, h.linConvStateBuf, h.pleConvStateBuf,
-            h.h4Buf, h.hcNormBuf, h.hcMBuf, h.hcInjectWBuf, h.xBuf, h.pleEmbedBuf, h.pleKvBuf,
+            h.h4Buf, h.hcNormBuf, h.hcMBuf, h.hcInjectWBuf, h.xBuf, h.pleEmbedBuf, h.pleEmbedBuf1, h.pleKvBuf,
             h.qkvBuf, h.linQkvReadyBuf, h.linGbBuf, h.attnOutBuf, h.fullQRotBuf, h.idxQRotBuf,
             h.idxScoresBuf, h.idxSelBlocksBuf, h.idxLastBlocksDump, h.routerLogitsBuf,
             h.sharedGateBuf, h.topkIdsBuf, h.topkWeightsBuf, h.routerLastTopkDump, h.moeActBuf,
-            h.logitsBuf, h.argmaxPvBuf, h.argmaxPiBuf, h.argmaxOutBuf, h.traceBuf,
+            h.logitsBuf, h.argmaxPvBuf, h.argmaxPiBuf, h.argmaxOutBuf, h.argmaxOutBuf1, h.tokIdBuf, h.tokIdBuf1, h.traceBuf,
             h.ropeInvFreqBuf, h.identityPageTableBuf, h.customPageTableBuf,
-            h.c1PosBuf, h.c1SeqBuf, h.c1NumBlksBuf,
-            h.splitMBuf, h.splitLBuf, h.splitOBuf, h.uniformBuf,
+            h.c1PosBuf, h.c1PosBuf1, h.c1SeqBuf, h.c1NumBlksBuf, h.c1NumBlksBuf1,
+            h.splitMBuf, h.splitLBuf, h.splitOBuf, h.uniformBuf, h.uniformBuf1,
             h.batchTokIdsBuf, h.batchPosBuf, h.batchSeqIdsBuf, h.batchNumBlksBuf,
             h.batchLogitIdxBuf, h.batchPageTablesBuf, h.batchPleEmbedBuf,
             h.batchH4Buf, h.batchHcNormBuf, h.batchHcRawDownBuf, h.batchHcMBuf,
@@ -1439,80 +1471,100 @@ static void encode_q4_gemv_c1(
     q4_barrier(enc);
 }
 
-static int run_q4_token_impl(
+typedef struct {
+    uint32_t ts_idx;
+    uint32_t hc_cnt;
+    uint32_t ts_ple[2];
+    uint32_t ts_hc[81][2];
+    uint32_t ts_lin[30][2];
+    uint32_t ts_idx_k[10][2];
+    uint32_t ts_full[10][2];
+    uint32_t ts_rtr[40][2];
+    uint32_t ts_mgu[40][2];
+    uint32_t ts_mdn[40][2];
+    uint32_t ts_lm[2];
+    uint32_t ts_am[2];
+} Q4TokenTsSlots;
+
+// Encodes ONE C=1 token forward pass into double-buffered slot `slot` (0 or 1) and calls `[cb endCommandBuffer]`.
+// Caller populates `tokIdBuf[slot]` and `pleEmbedBuf[slot]` anytime BEFORE committing `cb[slot]`, enabling
+// full CPU/GPU pipelining where step k's ~450 dispatches are encoded while step (k-1) executes on the GPU!
+static void encode_q4_token_into_slot(
     StudioQwen4Holder *h,
-    uint32_t token_id,
+    uint32_t slot,
+    id<MTL4CommandBuffer> cb_override,
+    bool reset_alloc,
+    size_t *u_cur_io,
+    bool do_embed,
+    uint64_t tok_addr_override,
+    uint32_t layer_start,
+    uint32_t layer_end,
     uint32_t pos,
     uint32_t seq_slot,
-    const float *ple_embed,
     uint64_t page_table_gpu,
     uint32_t page_table_len,
     bool compute_logits,
     bool capture_trace,
     bool do_profile,
-    Q4StepOutput *out_step,
-    Q4StageProfile *out_profile,
-    char *err_buf,
-    size_t err_buf_len)
+    bool write_ts_start,
+    bool write_ts_end,
+    Q4TokenTsSlots *ts_out)
 {
-    if (pos >= h.maxSeqLen) {
-        q4_set_err(err_buf, err_buf_len, @"pos >= maxSeqLen");
-        return -1;
-    }
-    if (seq_slot >= h.maxActiveSeqs) {
-        q4_set_err(err_buf, err_buf_len, @"seq_slot >= maxActiveSeqs");
-        return -1;
-    }
-    double t_wall0 = q4_now_ms();
+    id<MTL4CommandAllocator> alloc = (slot == 0u) ? h.allocator : h.allocator1;
+    id<MTL4CommandBuffer> cb = cb_override ? cb_override : ((slot == 0u) ? h.commandBuffer : h.commandBuffer1);
+    id<MTLBuffer> u_buf = (slot == 0u) ? h.uniformBuf : h.uniformBuf1;
+    id<MTLBuffer> ple_buf = (slot == 0u) ? h.pleEmbedBuf : h.pleEmbedBuf1;
+    id<MTLBuffer> pos_buf = (slot == 0u) ? h.c1PosBuf : h.c1PosBuf1;
+    id<MTLBuffer> nblk_buf = (slot == 0u) ? h.c1NumBlksBuf : h.c1NumBlksBuf1;
+    id<MTLBuffer> tok_buf = (slot == 0u) ? h.tokIdBuf : h.tokIdBuf1;
+    id<MTLBuffer> am_buf = (slot == 0u) ? h.argmaxOutBuf : h.argmaxOutBuf1;
 
-    if (ple_embed) {
-        memcpy(h.pleEmbedBuf.contents, ple_embed, Q4_HIDDEN_DIM * sizeof(float));
-    } else {
-        memset(h.pleEmbedBuf.contents, 0, Q4_HIDDEN_DIM * sizeof(float));
-    }
-    *(uint32_t *)h.c1PosBuf.contents = pos;
-    *(uint32_t *)h.c1SeqBuf.contents = 0u; // page_table_gpu points directly at this sequence's row
     uint32_t complete_4blks = (pos + 1u) >> 2;
-    *(uint32_t *)h.c1NumBlksBuf.contents = complete_4blks;
+    if (reset_alloc) {
+        *(uint32_t *)pos_buf.contents = pos;
+        *(uint32_t *)nblk_buf.contents = complete_4blks;
+        [alloc reset];
+    }
 
-    uint8_t *u_ptr = (uint8_t *)h.uniformBuf.contents;
-    uint64_t u_gpu = h.uniformBuf.gpuAddress;
-    size_t u_cur = 0;
+    uint8_t *u_ptr = (uint8_t *)u_buf.contents;
+    uint64_t u_gpu = u_buf.gpuAddress;
+    size_t u_cur = u_cur_io ? *u_cur_io : 0;
 
-    [h.allocator reset];
-    [h.commandBuffer beginCommandBufferWithAllocator:h.allocator];
-    id<MTL4ComputeCommandEncoder> enc = [h.commandBuffer computeCommandEncoder];
+    [cb beginCommandBufferWithAllocator:alloc];
+    id<MTL4ComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
     uint32_t ts_idx = 0;
     #define TS_MARK() do { if (do_profile && ts_idx < 1024u) [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:ts_idx++]; } while (0)
-    if (!do_profile) {
+    if (!do_profile && write_ts_start) {
         [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:0];
     }
     TS_MARK(); // 0: start
 
-    // 1. 4-bit Embedding -> tile 4 streams H[4, 2048]
-    uint64_t tok_a = q4_push_uniform(u_ptr, u_gpu, &u_cur, &token_id, sizeof(uint32_t));
-    [enc setComputePipelineState:h.psoEmbedC1];
-    [h.argTable setAddress:h.addrs.embed_tokens.weight atIndex:0];
-    [h.argTable setAddress:h.addrs.embed_tokens.scales atIndex:1];
-    [h.argTable setAddress:h.addrs.embed_tokens.biases atIndex:2];
-    [h.argTable setAddress:h.h4Buf.gpuAddress atIndex:3];
-    [h.argTable setAddress:tok_a atIndex:4];
-    [enc setArgumentTable:h.argTable];
-    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    q4_barrier(enc);
-    TS_MARK(); // 1: post embed
-
-    if (capture_trace) {
-        uint32_t slot = 0u;
-        uint64_t sa = q4_push_uniform(u_ptr, u_gpu, &u_cur, &slot, sizeof(uint32_t));
-        [enc setComputePipelineState:h.psoCopyTrace];
-        [h.argTable setAddress:h.h4Buf.gpuAddress atIndex:0];
-        [h.argTable setAddress:h.traceBuf.gpuAddress atIndex:1];
-        [h.argTable setAddress:sa atIndex:2];
+    if (do_embed) {
+        // 1. 4-bit Embedding -> tile 4 streams H[4, 2048] (reads token_id from slot's tokIdBuf or prev argmax!)
+        uint64_t tok_addr = (tok_addr_override != 0u) ? tok_addr_override : tok_buf.gpuAddress;
+        [enc setComputePipelineState:h.psoEmbedC1];
+        [h.argTable setAddress:h.addrs.embed_tokens.weight atIndex:0];
+        [h.argTable setAddress:h.addrs.embed_tokens.scales atIndex:1];
+        [h.argTable setAddress:h.addrs.embed_tokens.biases atIndex:2];
+        [h.argTable setAddress:h.h4Buf.gpuAddress atIndex:3];
+        [h.argTable setAddress:tok_addr atIndex:4];
         [enc setArgumentTable:h.argTable];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         q4_barrier(enc);
+        TS_MARK(); // 1: post embed
+
+        if (capture_trace) {
+            uint32_t tr_slot = 0u;
+            uint64_t sa = q4_push_uniform(u_ptr, u_gpu, &u_cur, &tr_slot, sizeof(uint32_t));
+            [enc setComputePipelineState:h.psoCopyTrace];
+            [h.argTable setAddress:h.h4Buf.gpuAddress atIndex:0];
+            [h.argTable setAddress:h.traceBuf.gpuAddress atIndex:1];
+            [h.argTable setAddress:sa atIndex:2];
+            [enc setArgumentTable:h.argTable];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            q4_barrier(enc);
+        }
     }
 
     const Q4ModelAddrs addrs = h.addrs;
@@ -1525,13 +1577,13 @@ static int run_q4_token_impl(
     uint32_t ts_rtr[40][2] = {{0}}, ts_mgu[40][2] = {{0}}, ts_mdn[40][2] = {{0}};
     uint32_t hc_cnt = 0;
 
-    for (uint32_t l = 0u; l < Q4_NUM_LAYERS; ++l) {
+    for (uint32_t l = layer_start; l < layer_end; ++l) {
         const Q4LayerAddrs *L = &addrs.layers[l];
 
         // Layer 1 PLE block (runs before layer 1 attn_hyper_connection!)
         if (l == addrs.ple_layer_idx) {
             if (do_profile) { ts_ple[0] = ts_idx; TS_MARK(); }
-            encode_q4_gemv_c1(h, enc, &addrs.ple.kv_proj, h.pleEmbedBuf.gpuAddress, h.pleKvBuf.gpuAddress,
+            encode_q4_gemv_c1(h, enc, &addrs.ple.kv_proj, ple_buf.gpuAddress, h.pleKvBuf.gpuAddress,
                               10240u, Q4_HIDDEN_DIM, 0u, u_ptr, u_gpu, &u_cur);
             Q4PleParams pp = { 1u, seq_slot, 0u, h.rmsEps };
             uint64_t pp_a = q4_push_uniform(u_ptr, u_gpu, &u_cur, &pp, sizeof(pp));
@@ -1670,7 +1722,7 @@ static int run_q4_token_impl(
                 [h.argTable setAddress:h.idxPoolKCacheBuf.gpuAddress atIndex:1];
                 [h.argTable setAddress:page_table_gpu atIndex:2];
                 [h.argTable setAddress:h.c1SeqBuf.gpuAddress atIndex:3];
-                [h.argTable setAddress:h.c1NumBlksBuf.gpuAddress atIndex:4];
+                [h.argTable setAddress:nblk_buf.gpuAddress atIndex:4];
                 [h.argTable setAddress:h.idxScoresBuf.gpuAddress atIndex:5];
                 [h.argTable setAddress:isp_a atIndex:6];
                 [enc setArgumentTable:h.argTable];
@@ -1682,7 +1734,7 @@ static int run_q4_token_impl(
                 uint64_t sel_dst = h.idxLastBlocksDump.gpuAddress + (uint64_t)fi * Q4_INDEXER_TOP_BLOCKS * sizeof(uint32_t);
                 [enc setComputePipelineState:h.psoIdxTopkSelect];
                 [h.argTable setAddress:h.idxScoresBuf.gpuAddress atIndex:0];
-                [h.argTable setAddress:h.c1NumBlksBuf.gpuAddress atIndex:1];
+                [h.argTable setAddress:nblk_buf.gpuAddress atIndex:1];
                 [h.argTable setAddress:sel_dst atIndex:2];
                 [h.argTable setAddress:tsp_a atIndex:3];
                 [enc setArgumentTable:h.argTable];
@@ -1708,7 +1760,7 @@ static int run_q4_token_impl(
             [h.argTable setAddress:L->full_q_norm atIndex:1];
             [h.argTable setAddress:L->full_k_norm atIndex:2];
             [h.argTable setAddress:h.ropeInvFreqBuf.gpuAddress atIndex:3];
-            [h.argTable setAddress:h.c1PosBuf.gpuAddress atIndex:4];
+            [h.argTable setAddress:pos_buf.gpuAddress atIndex:4];
             [h.argTable setAddress:h.c1SeqBuf.gpuAddress atIndex:5];
             [h.argTable setAddress:page_table_gpu atIndex:6];
             [h.argTable setAddress:h.fullQRotBuf.gpuAddress atIndex:7];
@@ -1734,7 +1786,7 @@ static int run_q4_token_impl(
             [enc setComputePipelineState:h.psoFullAttnSplitKv];
             [h.argTable setAddress:h.fullQRotBuf.gpuAddress atIndex:0];
             [h.argTable setAddress:h.qkvBuf.gpuAddress atIndex:1];
-            [h.argTable setAddress:h.c1PosBuf.gpuAddress atIndex:2];
+            [h.argTable setAddress:pos_buf.gpuAddress atIndex:2];
             [h.argTable setAddress:h.c1SeqBuf.gpuAddress atIndex:3];
             [h.argTable setAddress:page_table_gpu atIndex:4];
             [h.argTable setAddress:sel_src atIndex:5];
@@ -1887,17 +1939,78 @@ static int run_q4_token_impl(
         [enc setComputePipelineState:h.psoArgmaxStage2];
         [h.argTable setAddress:h.argmaxPvBuf.gpuAddress atIndex:0];
         [h.argTable setAddress:h.argmaxPiBuf.gpuAddress atIndex:1];
-        [h.argTable setAddress:h.argmaxOutBuf.gpuAddress atIndex:2];
+        [h.argTable setAddress:am_buf.gpuAddress atIndex:2];
         [enc setArgumentTable:h.argTable];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         if (do_profile) { ts_am[1] = ts_idx; TS_MARK(); }
     }
 
-    if (!do_profile) {
+    if (!do_profile && write_ts_end) {
         [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h.counterHeap atIndex:1];
     }
     [enc endEncoding];
-    [h.commandBuffer endCommandBuffer];
+    [cb endCommandBuffer];
+    if (u_cur_io) *u_cur_io = u_cur;
+    #undef TS_MARK
+
+    if (do_profile && ts_out) {
+        ts_out->ts_idx = ts_idx;
+        ts_out->hc_cnt = hc_cnt;
+        memcpy(ts_out->ts_ple, ts_ple, sizeof(ts_ple));
+        memcpy(ts_out->ts_hc, ts_hc, sizeof(ts_hc));
+        memcpy(ts_out->ts_lin, ts_lin, sizeof(ts_lin));
+        memcpy(ts_out->ts_idx_k, ts_idx_k, sizeof(ts_idx_k));
+        memcpy(ts_out->ts_full, ts_full, sizeof(ts_full));
+        memcpy(ts_out->ts_rtr, ts_rtr, sizeof(ts_rtr));
+        memcpy(ts_out->ts_mgu, ts_mgu, sizeof(ts_mgu));
+        memcpy(ts_out->ts_mdn, ts_mdn, sizeof(ts_mdn));
+        memcpy(ts_out->ts_lm, ts_lm, sizeof(ts_lm));
+        memcpy(ts_out->ts_am, ts_am, sizeof(ts_am));
+    }
+}
+
+static int run_q4_token_impl(
+    StudioQwen4Holder *h,
+    uint32_t token_id,
+    uint32_t pos,
+    uint32_t seq_slot,
+    const float *ple_embed,
+    uint64_t page_table_gpu,
+    uint32_t page_table_len,
+    bool compute_logits,
+    bool capture_trace,
+    bool do_profile,
+    Q4StepOutput *out_step,
+    Q4StageProfile *out_profile,
+    char *err_buf,
+    size_t err_buf_len)
+{
+    if (pos >= h.maxSeqLen) {
+        q4_set_err(err_buf, err_buf_len, @"pos >= maxSeqLen");
+        return -1;
+    }
+    if (seq_slot >= h.maxActiveSeqs) {
+        q4_set_err(err_buf, err_buf_len, @"seq_slot >= maxActiveSeqs");
+        return -1;
+    }
+    double t_wall0 = q4_now_ms();
+
+    *(uint32_t *)h.tokIdBuf.contents = token_id;
+    *(uint32_t *)h.c1SeqBuf.contents = 0u;
+    if (ple_embed) {
+        memcpy(h.pleEmbedBuf.contents, ple_embed, Q4_HIDDEN_DIM * sizeof(float));
+    } else {
+        memset(h.pleEmbedBuf.contents, 0, Q4_HIDDEN_DIM * sizeof(float));
+    }
+
+    Q4TokenTsSlots ts_slots;
+    if (do_profile) memset(&ts_slots, 0, sizeof(ts_slots));
+    size_t u_cur0 = 0;
+    encode_q4_token_into_slot(
+        h, 0u, nil, true, &u_cur0, true, 0u, 0u, Q4_NUM_LAYERS,
+        pos, seq_slot, page_table_gpu, page_table_len,
+        compute_logits, capture_trace, do_profile,
+        !do_profile, !do_profile, do_profile ? &ts_slots : NULL);
     q4_submit_and_wait(h);
 
     double wall_ms = q4_now_ms() - t_wall0;
@@ -1916,30 +2029,30 @@ static int run_q4_token_impl(
         out_step->host_wall_ms = wall_ms;
     }
 
-    if (do_profile && out_profile && ts_idx >= 2u) {
-        NSData *ts_data = [h.counterHeap resolveCounterRange:NSMakeRange(0, ts_idx)];
+    if (do_profile && out_profile && ts_slots.ts_idx >= 2u) {
+        NSData *ts_data = [h.counterHeap resolveCounterRange:NSMakeRange(0, ts_slots.ts_idx)];
         memset(out_profile, 0, sizeof(*out_profile));
-        if (ts_data && ts_data.length >= ts_idx * sizeof(MTL4TimestampHeapEntry)) {
+        if (ts_data && ts_data.length >= ts_slots.ts_idx * sizeof(MTL4TimestampHeapEntry)) {
             const MTL4TimestampHeapEntry *entries = (const MTL4TimestampHeapEntry *)ts_data.bytes;
             #define DIFF_MS(a, b) (((b) > (a) && entries[(b)].timestamp > entries[(a)].timestamp) ? ((double)(entries[(b)].timestamp - entries[(a)].timestamp) / 24000.0) : 0.0)
-            out_profile->total_gpu_ms = DIFF_MS(0, ts_idx - 1u);
+            out_profile->total_gpu_ms = DIFF_MS(0, ts_slots.ts_idx - 1u);
             out_profile->embed_ms = DIFF_MS(0, 1);
-            out_profile->ple_ms = DIFF_MS(ts_ple[0], ts_ple[1]);
-            for (uint32_t i = 0u; i < hc_cnt; ++i) out_profile->hc_ms += DIFF_MS(ts_hc[i][0], ts_hc[i][1]);
-            for (uint32_t i = 0u; i < 30u; ++i) out_profile->linear_attn_ms += DIFF_MS(ts_lin[i][0], ts_lin[i][1]);
+            out_profile->ple_ms = DIFF_MS(ts_slots.ts_ple[0], ts_slots.ts_ple[1]);
+            for (uint32_t i = 0u; i < ts_slots.hc_cnt; ++i) out_profile->hc_ms += DIFF_MS(ts_slots.ts_hc[i][0], ts_slots.ts_hc[i][1]);
+            for (uint32_t i = 0u; i < 30u; ++i) out_profile->linear_attn_ms += DIFF_MS(ts_slots.ts_lin[i][0], ts_slots.ts_lin[i][1]);
             for (uint32_t i = 0u; i < 10u; ++i) {
-                double idx_ms = DIFF_MS(ts_idx_k[i][0], ts_idx_k[i][1]);
-                double fl_ms = DIFF_MS(ts_full[i][0], ts_full[i][1]);
+                double idx_ms = DIFF_MS(ts_slots.ts_idx_k[i][0], ts_slots.ts_idx_k[i][1]);
+                double fl_ms = DIFF_MS(ts_slots.ts_full[i][0], ts_slots.ts_full[i][1]);
                 out_profile->indexer_ms += idx_ms;
                 out_profile->full_attn_ms += (fl_ms > idx_ms) ? (fl_ms - idx_ms) : 0.0;
             }
             for (uint32_t i = 0u; i < 40u; ++i) {
-                out_profile->router_ms += DIFF_MS(ts_rtr[i][0], ts_rtr[i][1]);
-                out_profile->moe_gate_up_ms += DIFF_MS(ts_mgu[i][0], ts_mgu[i][1]);
-                out_profile->moe_down_ms += DIFF_MS(ts_mdn[i][0], ts_mdn[i][1]);
+                out_profile->router_ms += DIFF_MS(ts_slots.ts_rtr[i][0], ts_slots.ts_rtr[i][1]);
+                out_profile->moe_gate_up_ms += DIFF_MS(ts_slots.ts_mgu[i][0], ts_slots.ts_mgu[i][1]);
+                out_profile->moe_down_ms += DIFF_MS(ts_slots.ts_mdn[i][0], ts_slots.ts_mdn[i][1]);
             }
-            out_profile->lm_head_ms = DIFF_MS(ts_lm[0], ts_lm[1]);
-            out_profile->argmax_ms = DIFF_MS(ts_am[0], ts_am[1]);
+            out_profile->lm_head_ms = DIFF_MS(ts_slots.ts_lm[0], ts_slots.ts_lm[1]);
+            out_profile->argmax_ms = DIFF_MS(ts_slots.ts_am[0], ts_slots.ts_am[1]);
             out_profile->accounted_ms = out_profile->embed_ms + out_profile->ple_ms + out_profile->hc_ms
                 + out_profile->linear_attn_ms + out_profile->full_attn_ms + out_profile->indexer_ms
                 + out_profile->router_ms + out_profile->moe_gate_up_ms + out_profile->moe_down_ms
@@ -1948,8 +2061,155 @@ static int run_q4_token_impl(
         }
     }
 
-    #undef TS_MARK
     return 0;
+}
+
+int studio_qwen4_decode_pipelined(
+    StudioQwen4Engine *engine,
+    uint32_t first_token_id,
+    uint32_t start_pos,
+    uint32_t seq_slot,
+    uint32_t num_steps,
+    Q4PleGatherCallback ple_cb,
+    void *ple_ctx,
+    uint32_t *out_token_ids,
+    Q4PipelinedOutput *out_stats,
+    char *err_buf,
+    size_t err_buf_len)
+{
+    if (!engine || !out_token_ids || !out_stats || num_steps == 0u) {
+        q4_set_err(err_buf, err_buf_len, @"Invalid args to studio_qwen4_decode_pipelined");
+        return -1;
+    }
+    @autoreleasepool {
+        StudioQwen4Holder *h = (__bridge StudioQwen4Holder *)engine;
+        if (start_pos + num_steps > h.maxSeqLen || seq_slot >= h.maxActiveSeqs) {
+            q4_set_err(err_buf, err_buf_len, @"Pipelined decode exceeds max_seq_len or seq_slot");
+            return -1;
+        }
+
+        [h.counterHeap invalidateCounterRange:NSMakeRange(0, 2)];
+        *(uint32_t *)h.c1SeqBuf.contents = 0u;
+        uint32_t num_pages = h.maxSeqLen / Q4_KV_BLOCK_SIZE;
+        uint64_t id_pt_gpu = h.identityPageTableBuf.gpuAddress;
+
+        id<MTL4CommandBuffer> cbs[2] = { h.commandBuffer, h.commandBuffer1 };
+        id<MTL4CommandBuffer> cbs_l0[2] = { h.commandBufferL0, h.commandBufferL0_1 };
+        id<MTLBuffer> tok_bufs[2] = { h.tokIdBuf, h.tokIdBuf1 };
+        id<MTLBuffer> ple_bufs[2] = { h.pleEmbedBuf, h.pleEmbedBuf1 };
+        id<MTLBuffer> am_bufs[2] = { h.argmaxOutBuf, h.argmaxOutBuf1 };
+
+        double t0 = q4_now_ms();
+
+        // Step 0: gather PLE directly into slot 0, encode full step, and commit immediately!
+        *(uint32_t *)tok_bufs[0].contents = first_token_id;
+        if (ple_cb) {
+            if (ple_cb(first_token_id, (float *)ple_bufs[0].contents, ple_ctx) != 0) {
+                q4_set_err(err_buf, err_buf_len, @"PLE gather callback failed on step 0");
+                return -1;
+            }
+        } else {
+            memset(ple_bufs[0].contents, 0, Q4_HIDDEN_DIM * sizeof(float));
+        }
+
+        size_t u_cur0 = 0;
+        encode_q4_token_into_slot(
+            h, 0u, cbs[0], true, &u_cur0, true, 0u, 0u, Q4_NUM_LAYERS,
+            start_pos, seq_slot, id_pt_gpu, num_pages,
+            true, false, false,
+            true, (num_steps == 1u), NULL);
+
+        id<MTL4CommandBuffer> cb0[1] = { cbs[0] };
+        [h.queue commit:cb0 count:1];
+        uint64_t prev_ev = ++h.nextEventValue;
+        [h.queue signalEvent:h.sharedEvent value:prev_ev];
+
+        // GPU-chained 2-CB pipelined loop (zero GPU queue-empty gap!):
+        //   1. While GPU runs step (k-1), CPU encodes cb_L0[cur] (Embed reading am_bufs[prev] + Layer 0)
+        //      and cb_L1_39[cur] (Layers 1..39 + lm_head + argmax) into slot (k&1), and COMMITS BOTH
+        //      to the Metal 4 queue separated by a GPU-side waitForEvent(pleReadyEvent)!
+        //   2. The instant step (k-1) finishes, GPU starts cb_L0[cur] IMMEDIATELY (~0.17 ms) while CPU
+        //      gathers PLE (~0.02 ms) into ple_bufs[cur] and signals pleReadyEvent in userspace!
+        //   3. By the time Layer 0 finishes, pleReadyEvent is already signaled -> ZERO GPU stall!
+        for (uint32_t k = 1u; k < num_steps; ++k) {
+            uint32_t cur = k & 1u;
+            uint32_t prev = (k - 1u) & 1u;
+            bool is_last = (k + 1u == num_steps);
+
+            size_t u_cur = 0;
+            encode_q4_token_into_slot(
+                h, cur, cbs_l0[cur], true, &u_cur, true, am_bufs[prev].gpuAddress, 0u, 1u,
+                start_pos + k, seq_slot, id_pt_gpu, num_pages,
+                false, false, false,
+                false, false, NULL);
+
+            encode_q4_token_into_slot(
+                h, cur, cbs[cur], false, &u_cur, false, 0u, 1u, Q4_NUM_LAYERS,
+                start_pos + k, seq_slot, id_pt_gpu, num_pages,
+                true, false, false,
+                false, is_last, NULL);
+
+            // Commit step k BEFORE waiting for step (k-1) so GPU queue never goes empty!
+            // Explicit MTL4CommandQueue events enforce strict FIFO ordering:
+            //   prev_ev -> cb_L0[cur] -> l0_ev & ple_ev -> cb_L1_39[cur] -> cur_ev!
+            [h.queue waitForEvent:h.sharedEvent value:prev_ev];
+            id<MTL4CommandBuffer> cbl0[1] = { cbs_l0[cur] };
+            [h.queue commit:cbl0 count:1];
+            uint64_t l0_ev = ++h.nextEventValue;
+            [h.queue signalEvent:h.sharedEvent value:l0_ev];
+
+            uint64_t ple_ev = ++h.nextPleEventValue;
+            [h.queue waitForEvent:h.sharedEvent value:l0_ev];
+            [h.queue waitForEvent:h.pleReadyEvent value:ple_ev];
+            id<MTL4CommandBuffer> cbrest[1] = { cbs[cur] };
+            [h.queue commit:cbrest count:1];
+            uint64_t cur_ev = ++h.nextEventValue;
+            [h.queue signalEvent:h.sharedEvent value:cur_ev];
+
+            // Wait for step (k-1) argmax, gather PLE into ple_bufs[cur], and release Layer 1!
+            while (h.sharedEvent.signaledValue < prev_ev) {
+                usleep(10);
+            }
+            uint32_t tok = *(const uint32_t *)am_bufs[prev].contents;
+            out_token_ids[k - 1u] = tok;
+            int ple_rc = 0;
+            if (ple_cb) {
+                ple_rc = ple_cb(tok, (float *)ple_bufs[cur].contents, ple_ctx);
+            } else {
+                memset(ple_bufs[cur].contents, 0, Q4_HIDDEN_DIM * sizeof(float));
+            }
+            h.pleReadyEvent.signaledValue = ple_ev;
+            if (ple_rc != 0) {
+                while (h.sharedEvent.signaledValue < cur_ev) {
+                    usleep(50);
+                }
+                q4_set_err(err_buf, err_buf_len, @"PLE gather callback failed during pipelined decode");
+                return -1;
+            }
+            prev_ev = cur_ev;
+        }
+
+        // Wait for final step
+        while (h.sharedEvent.signaledValue < prev_ev) {
+            usleep(10);
+        }
+        out_token_ids[num_steps - 1u] = *(const uint32_t *)am_bufs[(num_steps - 1u) & 1u].contents;
+        double t1 = q4_now_ms();
+
+        double gpu_total_ms = t1 - t0;
+        NSData *ts_data = [h.counterHeap resolveCounterRange:NSMakeRange(0, 2)];
+        if (ts_data && ts_data.length >= 2 * sizeof(MTL4TimestampHeapEntry)) {
+            const MTL4TimestampHeapEntry *entries = (const MTL4TimestampHeapEntry *)ts_data.bytes;
+            if (entries[1].timestamp > entries[0].timestamp) {
+                gpu_total_ms = (double)(entries[1].timestamp - entries[0].timestamp) / 24000.0;
+            }
+        }
+
+        out_stats->gpu_total_ms = gpu_total_ms;
+        out_stats->host_wall_ms = t1 - t0;
+        out_stats->tokens_generated = num_steps;
+        return 0;
+    }
 }
 
 int studio_qwen4_forward_token(

@@ -195,6 +195,17 @@ fn serialize_u32_array<S: serde::Serializer>(arr: &[u32], s: S) -> Result<S::Ok,
 }
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Q4PipelinedOutput {
+    pub gpu_total_ms: f64,
+    pub host_wall_ms: f64,
+    pub tokens_generated: u32,
+}
+
+type Q4PleGatherCallback =
+    Option<unsafe extern "C" fn(token_id: u32, out_ple_2048: *mut f32, ctx: *mut std::ffi::c_void) -> c_int>;
+
+#[repr(C)]
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct Q4BatchOutput {
     pub gpu_ms: f64,
@@ -308,6 +319,20 @@ unsafe extern "C" {
         seq_slot: u32,
         ple_embed: *const f32,
         out_profile: *mut Q4StageProfile,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> c_int;
+
+    fn studio_qwen4_decode_pipelined(
+        engine: *mut StudioQwen4Engine,
+        first_token_id: u32,
+        start_pos: u32,
+        seq_slot: u32,
+        num_steps: u32,
+        ple_cb: Q4PleGatherCallback,
+        ple_ctx: *mut std::ffi::c_void,
+        out_token_ids: *mut u32,
+        out_stats: *mut Q4PipelinedOutput,
         err_buf: *mut c_char,
         err_buf_len: usize,
     ) -> c_int;
@@ -825,6 +850,80 @@ impl Qwen4Metal4Engine {
             return Err(Metal4Error::Runtime(cstr_from_buf(&err_buf)));
         }
         Ok(out)
+    }
+
+    /// Double-buffered pipelined C=1 greedy decode: hides Metal 4 command buffer encoding
+    /// behind the previous step's GPU run, writes CPU PLE directly into shared GPU memory,
+    /// and resolves the timestamp counter heap once at the end.
+    pub fn decode_pipelined<F>(
+        &mut self,
+        first_token_id: u32,
+        start_pos: u32,
+        seq_slot: u32,
+        out_token_ids: &mut [u32],
+        mut ple_gather: F,
+    ) -> Result<Q4PipelinedOutput, Metal4Error>
+    where
+        F: FnMut(u32, &mut [f32]) -> Result<(), Metal4Error>,
+    {
+        if out_token_ids.is_empty() {
+            return Err(Metal4Error::Runtime(
+                "decode_pipelined requires at least 1 step".into(),
+            ));
+        }
+
+        struct PleCtx<'a, F> {
+            func: &'a mut F,
+            err: Option<Metal4Error>,
+        }
+
+        unsafe extern "C" fn trampoline<F>(
+            token_id: u32,
+            out_ple_2048: *mut f32,
+            ctx: *mut std::ffi::c_void,
+        ) -> c_int
+        where
+            F: FnMut(u32, &mut [f32]) -> Result<(), Metal4Error>,
+        {
+            let ctx = unsafe { &mut *(ctx as *mut PleCtx<'_, F>) };
+            let slice = unsafe { std::slice::from_raw_parts_mut(out_ple_2048, Q4_HIDDEN_DIM) };
+            match (ctx.func)(token_id, slice) {
+                Ok(()) => 0,
+                Err(e) => {
+                    ctx.err = Some(e);
+                    -1
+                }
+            }
+        }
+
+        let mut ctx = PleCtx {
+            func: &mut ple_gather,
+            err: None,
+        };
+        let mut stats = Q4PipelinedOutput::default();
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe {
+            studio_qwen4_decode_pipelined(
+                self.raw,
+                first_token_id,
+                start_pos,
+                seq_slot,
+                out_token_ids.len() as u32,
+                Some(trampoline::<F>),
+                (&mut ctx as *mut PleCtx<'_, F>).cast::<std::ffi::c_void>(),
+                out_token_ids.as_mut_ptr(),
+                &mut stats,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if let Some(e) = ctx.err {
+            return Err(e);
+        }
+        if rc != 0 {
+            return Err(Metal4Error::Runtime(cstr_from_buf(&err_buf)));
+        }
+        Ok(stats)
     }
 
     pub fn forward_batch(&mut self, req: &Q4BatchRequest<'_>) -> Result<Q4BatchOutput, Metal4Error> {

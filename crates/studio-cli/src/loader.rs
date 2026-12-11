@@ -917,12 +917,13 @@ impl Qwen4PleGatherer {
             .context("failed to gather Qwen4 PLE n-gram embeddings for batch")
     }
 
-    pub fn gather_multi_seq(
+    pub fn gather_multi_seq_into(
         &self,
         seq_slots: &[u32],
         token_ids: &[u32],
         histories: &mut [Qwen4PleTokenHistory],
-    ) -> Result<Vec<f32>> {
+        out: &mut Vec<f32>,
+    ) -> Result<()> {
         if seq_slots.len() != token_ids.len() {
             anyhow::bail!(
                 "gather_multi_seq length mismatch: seq_slots={} vs token_ids={}",
@@ -931,7 +932,7 @@ impl Qwen4PleGatherer {
             );
         }
         let histories_len = histories.len();
-        let mut out = vec![0.0f32; token_ids.len() * Q4_HIDDEN_DIM];
+        out.resize(token_ids.len() * Q4_HIDDEN_DIM, 0.0f32);
         for (i, (&slot, &tok)) in seq_slots.iter().zip(token_ids.iter()).enumerate() {
             let hist = histories.get_mut(slot as usize).ok_or_else(|| {
                 anyhow!("PLE history seq_slot {slot} out of bounds (len={histories_len})")
@@ -939,6 +940,17 @@ impl Qwen4PleGatherer {
             let start = i * Q4_HIDDEN_DIM;
             self.gather_token(tok, hist, &mut out[start..start + Q4_HIDDEN_DIM])?;
         }
+        Ok(())
+    }
+
+    pub fn gather_multi_seq(
+        &self,
+        seq_slots: &[u32],
+        token_ids: &[u32],
+        histories: &mut [Qwen4PleTokenHistory],
+    ) -> Result<Vec<f32>> {
+        let mut out = Vec::with_capacity(token_ids.len() * Q4_HIDDEN_DIM);
+        self.gather_multi_seq_into(seq_slots, token_ids, histories, &mut out)?;
         Ok(out)
     }
 }

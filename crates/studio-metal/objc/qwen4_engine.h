@@ -260,6 +260,31 @@ int studio_qwen4_profile_token(
     char *err_buf,
     size_t err_buf_len);
 
+typedef struct {
+    double gpu_total_ms;
+    double host_wall_ms;
+    uint32_t tokens_generated;
+} Q4PipelinedOutput;
+
+// Zero-copy CPU PLE n-gram gather callback invoked into the next slot's shared GPU buffer.
+// Must return 0 on success or non-zero on error.
+typedef int (*Q4PleGatherCallback)(uint32_t token_id, float *out_ple_2048, void *ctx);
+
+// Double-buffered pipelined C=1 greedy decode (hides Metal 4 CB encoding behind previous step's GPU run,
+// writes CPU PLE directly into shared GPU memory, and resolves counter heap once at end).
+int studio_qwen4_decode_pipelined(
+    StudioQwen4Engine *engine,
+    uint32_t first_token_id,
+    uint32_t start_pos,
+    uint32_t seq_slot,
+    uint32_t num_steps,
+    Q4PleGatherCallback ple_cb,
+    void *ple_ctx,
+    uint32_t *out_token_ids,
+    Q4PipelinedOutput *out_stats,
+    char *err_buf,
+    size_t err_buf_len);
+
 // Batched forward pass (chunked prefill B<=1024 or concurrent multi-seq decode C<=16)
 // inside ONE Metal 4 command buffer over strict 16-bit BF16 paged KV cache.
 int studio_qwen4_forward_batch(

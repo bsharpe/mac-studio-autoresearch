@@ -1451,23 +1451,26 @@ pub fn run_qwen4_decode_bench(
     }
     let prefill_wall_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
 
-    // Timed greedy decode loop.
+    // Timed double-buffered pipelined greedy decode loop (hides CB encoding behind previous step).
     let mut generated = Vec::with_capacity(decode_tokens);
     generated.push(next_tok);
 
     let timed_steps_u32 = decode_tokens.saturating_sub(1).max(1) as u32;
-    let mut pos = prompt_ids.len() as u32;
-    let mut gpu_total_ms = 0.0f64;
-    let t_dec = Instant::now();
-    for _ in 0..timed_steps_u32 {
-        ple.gather_token(next_tok, &mut history, &mut ple_buf)?;
-        let step = engine.forward_token(next_tok, pos, 0, Some(&ple_buf), true, false)?;
-        gpu_total_ms += step.gpu_feedback_ms;
-        next_tok = step.next_token_id;
-        generated.push(next_tok);
-        pos += 1;
-    }
-    let decode_wall_s = t_dec.elapsed().as_secs_f64();
+    let start_pos = prompt_ids.len() as u32;
+    let mut decoded_rest = vec![0u32; timed_steps_u32 as usize];
+    let pipe_stats = engine.decode_pipelined(
+        next_tok,
+        start_pos,
+        0,
+        &mut decoded_rest,
+        |tok, out_2048| {
+            ple.gather_token(tok, &mut history, out_2048)
+                .map_err(|e| studio_metal::Metal4Error::Runtime(e.to_string()))
+        },
+    )?;
+    generated.extend_from_slice(&decoded_rest);
+    let gpu_total_ms = pipe_stats.gpu_total_ms;
+    let decode_wall_s = pipe_stats.host_wall_ms / 1000.0;
 
     // For short default prompt, verify exact parity against golden trace on the first 16 tokens!
     if prompt_tokens_override.is_none() {

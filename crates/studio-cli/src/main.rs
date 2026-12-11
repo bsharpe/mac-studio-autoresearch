@@ -1522,6 +1522,9 @@ struct Qwen4HybridEngineAdapter {
     ple: loader::Qwen4PleGatherer,
     histories: Vec<Qwen4PleTokenHistory>,
     ple_scratch: Vec<f32>,
+    ple_batch_scratch: Vec<f32>,
+    flat_pts_scratch: Vec<u32>,
+    logit_idx_scratch: Vec<u32>,
     last_logits_from_batch: bool,
     last_batch_logit_count: usize,
 }
@@ -1535,6 +1538,9 @@ impl Qwen4HybridEngineAdapter {
             ple,
             histories,
             ple_scratch: vec![0.0f32; Q4_HIDDEN_DIM],
+            ple_batch_scratch: Vec::with_capacity(slots * Q4_HIDDEN_DIM),
+            flat_pts_scratch: Vec::with_capacity(slots * 256),
+            logit_idx_scratch: Vec::with_capacity(slots),
             last_logits_from_batch: false,
             last_batch_logit_count: 0,
         }
@@ -1664,26 +1670,31 @@ impl HybridServingEngine for Qwen4HybridEngineAdapter {
         page_tables: &[&[u32]],
     ) -> Result<Vec<u32>> {
         let c = seq_slots.len();
-        let ple_embeds = self
-            .ple
-            .gather_multi_seq(seq_slots, token_ids, &mut self.histories)?;
+        self.ple.gather_multi_seq_into(
+            seq_slots,
+            token_ids,
+            &mut self.histories,
+            &mut self.ple_batch_scratch,
+        )?;
         let stride = page_tables.iter().map(|pt| pt.len()).max().unwrap_or(1);
-        let mut flat_pts = vec![0u32; c * stride];
+        self.flat_pts_scratch.clear();
+        self.flat_pts_scratch.resize(c * stride, 0u32);
         for (i, pt) in page_tables.iter().enumerate() {
-            flat_pts[i * stride..i * stride + pt.len()].copy_from_slice(pt);
+            self.flat_pts_scratch[i * stride..i * stride + pt.len()].copy_from_slice(pt);
         }
-        let logit_indices: Vec<u32> = (0..c as u32).collect();
+        self.logit_idx_scratch.clear();
+        self.logit_idx_scratch.extend(0..c as u32);
         let req = Q4BatchRequest {
             token_ids,
             positions,
             seq_ids: seq_slots,
-            logit_indices: &logit_indices,
-            seq_page_tables: &flat_pts,
+            logit_indices: &self.logit_idx_scratch,
+            seq_page_tables: &self.flat_pts_scratch,
             page_table_seq_slots: Some(seq_slots),
             num_seqs: c as u32,
             page_table_stride: stride as u32,
             is_single_seq_prefill: false,
-            ple_embeds: Some(&ple_embeds),
+            ple_embeds: Some(&self.ple_batch_scratch),
         };
         let out = self.engine.forward_batch(&req)?;
         self.last_logits_from_batch = true;
