@@ -1,5 +1,6 @@
 pub mod draft;
 pub mod qwen3;
+pub mod qwen4;
 
 use serde::Serialize;
 use std::ffi::CStr;
