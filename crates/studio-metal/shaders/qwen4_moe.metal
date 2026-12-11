@@ -364,6 +364,213 @@ kernel void q4_batch_hc_up_mix(
     }
 }
 
+// A6b. Batched Bandwidth-Saturated Mix-Up + Sigmoid + 4-Stream Mean for 2 <= B <= 8
+//      Reads up_w[8192, 256] ONCE across all B tokens with 512 TGs (12.8 waves on 40 cores!)
+//      and bit-for-bit identical arithmetic to q4_batch_hc_up_mix.
+//      Grid: (2048 / 4 = 512, 1, 1), threadsPerThreadgroup = 128.
+kernel void q4_batch_hc_up_mix_sgmm_m8(
+    device const uint* up_w_u32 [[buffer(0)]],    // [8192, 32] u32
+    device const bfloat2* up_sb2 [[buffer(1)]],   // [8192, 4] bfloat2
+    device const float* batch_m [[buffer(2)]],    // [B, 256]
+    device const float* batch_n [[buffer(3)]],    // [B, 8192]
+    device float* batch_x [[buffer(4)]],          // [B, 2048]
+    constant uint& batch_size [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    uint sid = tid >> 5;
+    uint lane = tid & 31u;
+    uint c = tgid * 4u + sid;
+    uint grp = lane >> 3;
+
+    float x_acc[8];
+    #pragma unroll
+    for (uint b = 0u; b < 8u; ++b) x_acc[b] = 0.0f;
+
+    #pragma unroll
+    for (uint st = 0u; st < 4u; ++st) {
+        ulong r = (ulong)(st * Q4_HIDDEN + c);
+        uint pw = up_w_u32[r * 32ul + (ulong)lane];
+        float2 sb = float2(up_sb2[r * 4ul + (ulong)grp]);
+        for (uint b = 0u; b < batch_size; ++b) {
+            device const float4* m4 = (device const float4*)(batch_m + (ulong)b * 256ul);
+            float4 ma = m4[lane * 2u + 0u];
+            float4 mb = m4[lane * 2u + 1u];
+            float sum_m = ((ma.x + ma.y) + (ma.z + ma.w)) + ((mb.x + mb.y) + (mb.z + mb.w));
+            float g_raw = simd_sum(fma(sb.x, q4_word_dot(pw, ma, mb), sb.y * sum_m));
+            if (lane == 0u) {
+                x_acc[b] += q4_sigmoid(g_raw) * batch_n[(ulong)b * (ulong)Q4_HC_DIM + r];
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        for (uint b = 0u; b < batch_size; ++b) {
+            batch_x[(ulong)b * (ulong)Q4_HIDDEN + (ulong)c] = x_acc[b] * 0.25f;
+        }
+    }
+}
+
+// A6c. Batched FP32 SGMM Mix-Up + Sigmoid + 4-Stream Mean for B > 8 (BM=32, BN=32, BK=16, 5.75 KiB SRAM)
+//      Uses exact per-group (sb.x * dot(nibble, m) + sb.y * sum_m) matching C=1 & scalar reference.
+//      Grid: (2048 / 32 = 64, ceil(B / 32), 1), threadsPerThreadgroup = 128.
+kernel void q4_batch_hc_up_mix_sgmm_m32(
+    device const uint* up_w_u32 [[buffer(0)]],    // [8192, 32] u32
+    device const bfloat2* up_sb2 [[buffer(1)]],   // [8192, 4] bfloat2
+    device const float* batch_m [[buffer(2)]],    // [B, 256]
+    device const float* batch_n [[buffer(3)]],    // [B, 8192]
+    device float* batch_x [[buffer(4)]],          // [B, 2048]
+    constant uint& batch_size [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    uint c_base = tgid.x * 32u;
+    uint b_base = tgid.y * 32u;
+    if (b_base >= batch_size) return;
+
+    uint sid = tid >> 5;
+    uint lane = tid & 31u;
+    uint sg_m = (sid >> 1) * 16u;
+    uint sg_n = (sid & 1u) * 16u;
+
+    threadgroup float As[32][20];      // 2.5 KiB
+    threadgroup float Bs[32][20];      // 2.5 KiB
+    threadgroup float sum_m_tg[4][32]; // 0.5 KiB
+    threadgroup float2 sb_tg[4][32];   // 1.0 KiB (total 6.5 KiB <= 7.5 KiB!)
+
+    // Precompute exact per-group sum_m[g][m] once for all 4 streams
+    for (uint m = sid; m < 32u; m += 4u) {
+        if (b_base + m < batch_size) {
+            device const float2* mr2 = (device const float2*)(batch_m + (ulong)(b_base + m) * 256ul);
+            #pragma unroll
+            for (uint g = 0u; g < 4u; ++g) {
+                float2 v = mr2[g * 32u + lane];
+                float sm = simd_sum(v.x + v.y);
+                if (lane == 0u) sum_m_tg[g][m] = sm;
+            }
+        } else if (lane == 0u) {
+            sum_m_tg[0][m] = 0.0f; sum_m_tg[1][m] = 0.0f;
+            sum_m_tg[2][m] = 0.0f; sum_m_tg[3][m] = 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint am = tid >> 2;
+    uint a_col = (tid & 3u) << 2;
+    uint wn = tid >> 1;
+    uint wk = tid & 1u;
+    uint bk = wk << 3;
+    bool a_ok = (b_base + am < batch_size);
+    device const float* m_row = batch_m + (ulong)(a_ok ? (b_base + am) : 0u) * 256ul;
+
+    uint r_lane = ((lane >> 1) & 3u) | ((lane >> 2) & 4u);
+    uint c_lane = ((lane & 1u) << 1) | ((lane >> 1) & 4u);
+
+    float x00_0 = 0.0f, x00_1 = 0.0f, x01_0 = 0.0f, x01_1 = 0.0f;
+    float x10_0 = 0.0f, x10_1 = 0.0f, x11_0 = 0.0f, x11_1 = 0.0f;
+
+    #pragma unroll
+    for (uint st = 0u; st < 4u; ++st) {
+        float g00_0 = 0.0f, g00_1 = 0.0f, g01_0 = 0.0f, g01_1 = 0.0f;
+        float g10_0 = 0.0f, g10_1 = 0.0f, g11_0 = 0.0f, g11_1 = 0.0f;
+
+        if (st > 0u) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        // Load all 4 groups of scales/biases for all 32 cols (128 threads = 4 x 32!)
+        {
+            uint sg_g = tid >> 5;
+            uint sg_c = tid & 31u;
+            ulong sbr = (ulong)(st * Q4_HIDDEN + c_base + sg_c) * 4ul + (ulong)sg_g;
+            sb_tg[sg_g][sg_c] = float2(up_sb2[sbr]);
+        }
+
+        ulong r_row = (ulong)(st * Q4_HIDDEN + c_base + (wn & 31u));
+        device const uint* w_ptr = up_w_u32 + r_row * 32ul + (ulong)wk;
+
+        #pragma unroll
+        for (uint g = 0u; g < 4u; ++g) {
+            simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+            #pragma unroll
+            for (uint k_sub = 0u; k_sub < 64u; k_sub += 16u) {
+                uint k_base = g * 64u + k_sub;
+                if (a_ok) {
+                    *(threadgroup float4*)(&As[am][a_col]) = *(device const float4*)(m_row + (ulong)(k_base + a_col));
+                } else {
+                    *(threadgroup float4*)(&As[am][a_col]) = float4(0.0f);
+                }
+                if (tid < 64u) {
+                    uint p0 = *w_ptr; w_ptr += 2u;
+                    *(threadgroup float4*)(&Bs[wn][bk + 0u]) = float4(float((p0>>0)&15u), float((p0>>4)&15u), float((p0>>8)&15u), float((p0>>12)&15u));
+                    *(threadgroup float4*)(&Bs[wn][bk + 4u]) = float4(float((p0>>16)&15u), float((p0>>20)&15u), float((p0>>24)&15u), float((p0>>28)&15u));
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                #pragma unroll
+                for (uint ks = 0u; ks < 16u; ks += 8u) {
+                    simdgroup_float8x8 a0, a1, b0, b1;
+                    simdgroup_load(a0, &As[sg_m + 0u][ks], 20, ulong2(0, 0), false);
+                    simdgroup_load(a1, &As[sg_m + 8u][ks], 20, ulong2(0, 0), false);
+                    simdgroup_load(b0, &Bs[sg_n + 0u][ks], 20, ulong2(0, 0), true);
+                    simdgroup_load(b1, &Bs[sg_n + 8u][ks], 20, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+                    simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+                    simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+                    simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            #define HC_GRP_ACC(acc_m, rm_o, rn_o, g0, g1) do { \
+                float _sm = sum_m_tg[g][sg_m + (rm_o) + r_lane]; \
+                float2 _s0 = sb_tg[g][sg_n + (rn_o) + c_lane + 0u]; \
+                float2 _s1 = sb_tg[g][sg_n + (rn_o) + c_lane + 1u]; \
+                (g0) += fma(_s0.x, (acc_m).thread_elements()[0], _s0.y * _sm); \
+                (g1) += fma(_s1.x, (acc_m).thread_elements()[1], _s1.y * _sm); \
+            } while (0)
+            HC_GRP_ACC(acc00, 0u, 0u, g00_0, g00_1);
+            HC_GRP_ACC(acc01, 0u, 8u, g01_0, g01_1);
+            HC_GRP_ACC(acc10, 8u, 0u, g10_0, g10_1);
+            HC_GRP_ACC(acc11, 8u, 8u, g11_0, g11_1);
+            #undef HC_GRP_ACC
+        }
+
+        #define HC_UP_ACC(rm_o, rn_o, g0, g1, x0, x1) do { \
+            uint _gm = b_base + sg_m + (rm_o) + r_lane; \
+            if (_gm < batch_size) { \
+                uint _gc = c_base + sg_n + (rn_o) + c_lane; \
+                ulong _no = (ulong)_gm * (ulong)Q4_HC_DIM + (ulong)(st * Q4_HIDDEN + _gc); \
+                (x0) += q4_sigmoid((g0)) * batch_n[_no + 0ul]; \
+                (x1) += q4_sigmoid((g1)) * batch_n[_no + 1ul]; \
+            } \
+        } while (0)
+        HC_UP_ACC(0u, 0u, g00_0, g00_1, x00_0, x00_1);
+        HC_UP_ACC(0u, 8u, g01_0, g01_1, x01_0, x01_1);
+        HC_UP_ACC(8u, 0u, g10_0, g10_1, x10_0, x10_1);
+        HC_UP_ACC(8u, 8u, g11_0, g11_1, x11_0, x11_1);
+        #undef HC_UP_ACC
+    }
+
+    #define HC_UP_ST(rm_o, rn_o, x0, x1) do { \
+        uint _gm = b_base + sg_m + (rm_o) + r_lane; \
+        if (_gm < batch_size) { \
+            uint _gc = c_base + sg_n + (rn_o) + c_lane; \
+            ulong _dst = (ulong)_gm * (ulong)Q4_HIDDEN + (ulong)_gc; \
+            batch_x[_dst + 0ul] = (x0) * 0.25f; \
+            batch_x[_dst + 1ul] = (x1) * 0.25f; \
+        } \
+    } while (0)
+    HC_UP_ST(0u, 0u, x00_0, x00_1);
+    HC_UP_ST(0u, 8u, x01_0, x01_1);
+    HC_UP_ST(8u, 0u, x10_0, x10_1);
+    HC_UP_ST(8u, 8u, x11_0, x11_1);
+    #undef HC_UP_ST
+}
+
 // ============================================================================
 // SECTION B: LAYER-1 PLE BLOCK (GATE + DILATED CONV1D k=4, d=3 + RESIDUAL ADD)
 // ============================================================================
@@ -1478,6 +1685,117 @@ kernel void q4_moe_router_bf16_and_shared_gate(
     }
 }
 
+// E1b. Batched FP32 SGMM BF16 Router + Shared Gate for B > 64 (BM=32, BN=32, BK=16, 5.0 KiB SRAM!)
+//      Grid: (9, ceil(B / 32), 1), threadsPerThreadgroup = 128.
+//      tgid.x 0..7 -> 32 experts per TG (256 total); tgid.x == 8 -> shared_expert_gate for B tile.
+kernel void q4_batch_router_bf16_sgmm_m32(
+    device const bfloat* router_w [[buffer(0)]],     // [256, 2048] bfloat
+    device const uint4* sh_gate_w [[buffer(1)]],     // [1, 64] uint4
+    device const bfloat2* sh_gate_sb2 [[buffer(2)]], // [1, 32] bfloat2
+    device const float* batch_x [[buffer(3)]],       // [B, 2048]
+    device float* router_logits [[buffer(4)]],       // [B, 256]
+    device float* shared_gate_out [[buffer(5)]],     // [B]
+    constant uint& batch_size [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    uint b_base = tgid.y * 32u;
+    if (b_base >= batch_size) return;
+
+    uint sid = tid >> 5;
+    uint lane = tid & 31u;
+
+    if (tgid.x == 8u) {
+        for (uint m = sid; m < 32u; m += 4u) {
+            uint b = b_base + m;
+            if (b >= batch_size) break;
+            device const float4* x4 = (device const float4*)(batch_x + (ulong)b * 2048ul);
+            float acc = 0.0f;
+            for (uint half_i = 0u; half_i < 2u; ++half_i) {
+                uint u4_idx = half_i * 32u + lane;
+                uint grp = u4_idx >> 1;
+                uint4 wv = sh_gate_w[u4_idx];
+                uint xb = u4_idx << 3;
+                float qx = 0.0f, sum_x = 0.0f;
+                #define SHG_M32(pw, j0, j1) do { \
+                    float4 xa = x4[xb + (j0)], xb_v = x4[xb + (j1)]; \
+                    sum_x += ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb_v.x + xb_v.y) + (xb_v.z + xb_v.w)); \
+                    qx += q4_word_dot((pw), xa, xb_v); \
+                } while (0)
+                SHG_M32(wv.x, 0, 1);
+                SHG_M32(wv.y, 2, 3);
+                SHG_M32(wv.z, 4, 5);
+                SHG_M32(wv.w, 6, 7);
+                #undef SHG_M32
+                float2 sb = float2(sh_gate_sb2[grp]);
+                acc = fma(sb.x, qx, fma(sb.y, sum_x, acc));
+            }
+            float v = simd_sum(acc);
+            if (lane == 0u) shared_gate_out[b] = q4_sigmoid(v);
+        }
+        return;
+    }
+
+    uint row_base = tgid.x * 32u;
+    uint sg_m = (sid >> 1) * 16u;
+    uint sg_n = (sid & 1u) * 16u;
+
+    threadgroup float As[32][20]; // 2.5 KiB
+    threadgroup float Bs[32][20]; // 2.5 KiB (total 5.0 KiB <= 7.5 KiB!)
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    uint am = tid >> 2;
+    uint a_col = (tid & 3u) << 2;
+    bool a_ok = (b_base + am < batch_size);
+    device const float* x_row = batch_x + (ulong)(a_ok ? (b_base + am) : 0u) * 2048ul;
+    device const bfloat* w_row = router_w + (ulong)(row_base + am) * 2048ul;
+
+    for (uint k_base = 0u; k_base < 2048u; k_base += 16u) {
+        if (a_ok) {
+            *(threadgroup float4*)(&As[am][a_col]) = *(device const float4*)(x_row + (ulong)(k_base + a_col));
+        } else {
+            *(threadgroup float4*)(&As[am][a_col]) = float4(0.0f);
+        }
+        *(threadgroup float4*)(&Bs[am][a_col]) = float4(*(device const bfloat4*)(w_row + (ulong)(k_base + a_col)));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint ks = 0u; ks < 16u; ks += 8u) {
+            simdgroup_float8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, &As[sg_m + 0u][ks], 20, ulong2(0, 0), false);
+            simdgroup_load(a1, &As[sg_m + 8u][ks], 20, ulong2(0, 0), false);
+            simdgroup_load(b0, &Bs[sg_n + 0u][ks], 20, ulong2(0, 0), true);
+            simdgroup_load(b1, &Bs[sg_n + 8u][ks], 20, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+            simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+            simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+            simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    uint r_lane = ((lane >> 1) & 3u) | ((lane >> 2) & 4u);
+    uint c_lane = ((lane & 1u) << 1) | ((lane >> 1) & 4u);
+    #define ST_RTR(acc_m, rm_o, rn_o) do { \
+        uint _gm = b_base + sg_m + (rm_o) + r_lane; \
+        if (_gm < batch_size) { \
+            uint _gn = row_base + sg_n + (rn_o) + c_lane; \
+            ulong _dst = (ulong)_gm * 256ul + (ulong)_gn; \
+            router_logits[_dst + 0ul] = (acc_m).thread_elements()[0]; \
+            router_logits[_dst + 1ul] = (acc_m).thread_elements()[1]; \
+        } \
+    } while (0)
+    ST_RTR(acc00, 0u, 0u);
+    ST_RTR(acc01, 0u, 8u);
+    ST_RTR(acc10, 8u, 0u);
+    ST_RTR(acc11, 8u, 8u);
+    #undef ST_RTR
+}
+
 // Inline helper: 32-lane Softmax + Top-8 over 256 router logits (8 floats/lane = 2x float4!)
 inline void simd_router256_topk8(
     device const float4* router_logits4, // [64] float4 = 256 logits
@@ -1751,14 +2069,16 @@ kernel void q4_batch_route_bucket_256(
     uint e [[thread_index_in_threadgroup]])
 {
     uint total_pairs = batch_size * 8u;
-    uint count = 0u;
-    for (uint i = 0u; i < total_pairs; ++i) {
-        if (topk_ids[i] == e) count += 1u;
-    }
+    threadgroup atomic_uint tg_cnt[256];
+    threadgroup atomic_uint tg_cur[256];
+    atomic_store_explicit(&tg_cnt[e], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    threadgroup uint tg_cnt[256];
-    threadgroup uint tg_off[256];
-    tg_cnt[e] = count;
+    // Parallel coalesced histogram: 256 threads stride across total_pairs (32 iters @ B=1024 vs 8192!)
+    for (uint i = e; i < total_pairs; i += 256u) {
+        uint exp_id = topk_ids[i];
+        atomic_fetch_add_explicit(&tg_cnt[exp_id], 1u, memory_order_relaxed);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (e == 0u) {
@@ -1766,8 +2086,8 @@ kernel void q4_batch_route_bucket_256(
         uint n_act = 0u;
         uint n_tiles = 0u;
         for (uint i = 0u; i < 256u; ++i) {
-            uint c = tg_cnt[i];
-            tg_off[i] = off;
+            uint c = atomic_load_explicit(&tg_cnt[i], memory_order_relaxed);
+            atomic_store_explicit(&tg_cur[i], off, memory_order_relaxed);
             expert_counts[i] = c;
             expert_offsets[i] = off;
             if (c > 0u) {
@@ -1788,16 +2108,13 @@ kernel void q4_batch_route_bucket_256(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (count > 0u) {
-        uint cur = tg_off[e];
-        for (uint i = 0u; i < total_pairs; ++i) {
-            if (topk_ids[i] == e) {
-                sorted_tok[cur] = i >> 3;
-                sorted_slot[cur] = i & 7u;
-                sorted_weight[cur] = topk_weights[i];
-                cur += 1u;
-            }
-        }
+    // Parallel coalesced scatter (order within expert bucket does not affect independent token outputs!)
+    for (uint i = e; i < total_pairs; i += 256u) {
+        uint exp_id = topk_ids[i];
+        uint cur = atomic_fetch_add_explicit(&tg_cur[exp_id], 1u, memory_order_relaxed);
+        sorted_tok[cur] = i >> 3;
+        sorted_slot[cur] = i & 7u;
+        sorted_weight[cur] = topk_weights[i];
     }
 }
 

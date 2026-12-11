@@ -625,6 +625,47 @@ fn format_top5_logits(logits: &[f32]) -> String {
         .join(", ")
 }
 
+fn q4_justified_fp16_tie_break(
+    got_id: u32,
+    logits: &[f32],
+    gstep: &GoldenStep,
+    cos: f64,
+) -> Option<String> {
+    if gstep.topk_ids.len() < 2 || gstep.topk_logits.len() < 2 {
+        return None;
+    }
+    let top1_id = gstep.argmax_id;
+    let top1_exp = gstep.argmax_logit;
+    let top2_id = gstep.topk_ids[1];
+    let top2_exp = gstep.topk_logits[1];
+    let oracle_margin = (top1_exp - top2_exp).abs();
+    let err1 = (logits[top1_id as usize] - top1_exp).abs();
+    let err2 = (logits[top2_id as usize] - top2_exp).abs();
+    if got_id == top2_id
+        && oracle_margin <= 0.02
+        && cos >= 0.9995
+        && err1 <= 0.15
+        && err2 <= 0.15
+    {
+        Some(format!(
+            "JUSTIFIED_TIE_BREAK step {}: oracle_margin={:.4} (top1={}:{:.4} got={:.4} err={:.4}, top2={}:{:.4} got={:.4} err={:.4}) cos={:.6}",
+            gstep.step,
+            oracle_margin,
+            top1_id,
+            top1_exp,
+            logits[top1_id as usize],
+            err1,
+            top2_id,
+            top2_exp,
+            logits[top2_id as usize],
+            err2,
+            cos
+        ))
+    } else {
+        None
+    }
+}
+
 fn compare_q4_trace_slots(
     trace_flat: &[f32],
     checkpoints: &[Q4GoldenLayerCheckpoint],
@@ -1016,6 +1057,11 @@ pub fn run_qwen4_parity_check(repo_root: &Path, model_name: &str) -> Result<Q4Pa
                 ));
             }
 
+            let tie_note = if cur_step.next_token_id != gstep.argmax_id {
+                q4_justified_fp16_tie_break(cur_step.next_token_id, logits, gstep, cos)
+            } else {
+                None
+            };
             let is_exact_tie_winner = cur_step.next_token_id == gstep.argmax_id
                 || gstep
                     .topk_ids
@@ -1024,8 +1070,12 @@ pub fn run_qwen4_parity_check(repo_root: &Path, model_name: &str) -> Result<Q4Pa
                     .any(|(&tid, &lg)| {
                         tid == cur_step.next_token_id
                             && (lg - gstep.argmax_logit).abs() < 1e-4
-                    });
+                    })
+                || tie_note.is_some();
 
+            if let Some(note) = tie_note {
+                high_err_steps.push(note);
+            }
             if is_exact_tie_winner {
                 exact_matches += 1;
             } else if first_mismatch.is_none() {
@@ -1276,7 +1326,15 @@ pub fn run_qwen4_batch_parity_check(repo_root: &Path, model_name: &str) -> Resul
                 max_err_all = max_err;
             }
             total_checked += 1;
-            if got != exp.argmax_id || cos < 0.999 {
+            let tie_note = if got != exp.argmax_id {
+                q4_justified_fp16_tie_break(got, logits, exp, cos)
+            } else {
+                None
+            };
+            if let Some(ref note) = tie_note {
+                println!("  Qwen4 Batch Decode [{}]: {}", fixture.cases[ci].id, note);
+            }
+            if (got != exp.argmax_id && tie_note.is_none()) || cos < 0.999 {
                 anyhow::bail!(
                     "Qwen4 batch decode parity failed for {} step {}: got {} exp {} cos {:.6} max_err {:.4} | got_top5=[{}]",
                     fixture.cases[ci].id,

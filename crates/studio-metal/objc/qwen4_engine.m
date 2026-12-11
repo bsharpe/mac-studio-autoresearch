@@ -323,6 +323,8 @@ typedef struct {
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchGroupRms;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchHcDownAct;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchHcUpMix;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoBatchHcUpSgmmM8;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoBatchHcUpSgmmM32;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoPleGateConvC1;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchPleGatePrep;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchPleConvAdd;
@@ -341,6 +343,7 @@ typedef struct {
 @property (nonatomic, strong) id<MTLComputePipelineState> psoIdxScoreBlocks;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoIdxTopkSelect;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoRouterBf16;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoBatchRouterBf16Sgmm;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoMoeGateUpC1;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoMoeDownHcC1;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBatchRouterTopk8;
@@ -796,9 +799,9 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
             }
         }
 
-        // Compile all 47 Qwen4 PSOs in parallel using plain newComputePipelineStateWithFunction (Rule #5!)
-        static const NSUInteger kNumPsos = 47;
-        static NSString * const kPsoNames[47] = {
+        // Compile all 50 Qwen4 PSOs in parallel using plain newComputePipelineStateWithFunction (Rule #5!)
+        static const NSUInteger kNumPsos = 50;
+        static NSString * const kPsoNames[50] = {
             @"q4_embed_tile4_q4",
             @"q4_batch_embed_tile4_q4",
             @"q4_hc_norm_down_c1",
@@ -806,6 +809,8 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
             @"q4_batch_group_rmsnorm",
             @"q4_batch_hc_down_act",
             @"q4_batch_hc_up_mix",
+            @"q4_batch_hc_up_mix_sgmm_m8",
+            @"q4_batch_hc_up_mix_sgmm_m32",
             @"q4_ple_gate_conv_add_c1",
             @"q4_batch_ple_gate_prep",
             @"q4_batch_ple_conv_add",
@@ -824,6 +829,7 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
             @"q4_indexer_score_blocks",
             @"q4_indexer_topk_select",
             @"q4_moe_router_bf16_and_shared_gate",
+            @"q4_batch_router_bf16_sgmm_m32",
             @"q4_moe_gate_up_swiglu_c1",
             @"q4_moe_down_hc_scatter_c1",
             @"q4_batch_router256_topk8",
@@ -847,7 +853,7 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
             @"q4_zero_f32_buf",
             @"q4_copy_f32_buf",
         };
-        void *raw_psos[47] = { NULL };
+        void *raw_psos[50] = { NULL };
         void **p_raw = raw_psos;
         __block NSString *first_pso_err = nil;
         dispatch_apply(kNumPsos, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
@@ -1055,6 +1061,8 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
         h.psoBatchGroupRms = psos[pi++];
         h.psoBatchHcDownAct = psos[pi++];
         h.psoBatchHcUpMix = psos[pi++];
+        h.psoBatchHcUpSgmmM8 = psos[pi++];
+        h.psoBatchHcUpSgmmM32 = psos[pi++];
         h.psoPleGateConvC1 = psos[pi++];
         h.psoBatchPleGatePrep = psos[pi++];
         h.psoBatchPleConvAdd = psos[pi++];
@@ -1073,6 +1081,7 @@ StudioQwen4Engine *studio_qwen4_engine_create_and_gpu_pack(
         h.psoIdxScoreBlocks = psos[pi++];
         h.psoIdxTopkSelect = psos[pi++];
         h.psoRouterBf16 = psos[pi++];
+        h.psoBatchRouterBf16Sgmm = psos[pi++];
         h.psoMoeGateUpC1 = psos[pi++];
         h.psoMoeDownHcC1 = psos[pi++];
         h.psoBatchRouterTopk8 = psos[pi++];
@@ -2085,14 +2094,29 @@ static void encode_q4_batch_hc(
     [enc dispatchThreadgroups:MTLSizeMake(batch_size, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     q4_barrier(enc);
 
-    [enc setComputePipelineState:h.psoBatchHcUpMix];
     [h.argTable setAddress:hc->mix_up.weight atIndex:0];
     [h.argTable setAddress:hc->mix_up.scales atIndex:1];
     [h.argTable setAddress:h.batchHcMBuf.gpuAddress atIndex:2];
     [h.argTable setAddress:h.batchHcNormBuf.gpuAddress atIndex:3];
     [h.argTable setAddress:h.batchXBuf.gpuAddress atIndex:4];
-    [enc setArgumentTable:h.argTable];
-    [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN_DIM / 4u, batch_size, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    if (batch_size == 1u) {
+        [enc setComputePipelineState:h.psoBatchHcUpMix];
+        [enc setArgumentTable:h.argTable];
+        [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN_DIM / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else {
+        uint64_t bs_a = q4_push_uniform(u_ptr, u_gpu, u_cur, &batch_size, sizeof(uint32_t));
+        [h.argTable setAddress:bs_a atIndex:5];
+        if (batch_size <= 8u) {
+            [enc setComputePipelineState:h.psoBatchHcUpSgmmM8];
+            [enc setArgumentTable:h.argTable];
+            [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN_DIM / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            [enc setComputePipelineState:h.psoBatchHcUpSgmmM32];
+            [enc setArgumentTable:h.argTable];
+            [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN_DIM / 32u, (batch_size + 31u) / 32u, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+    }
     q4_barrier(enc);
 }
 
@@ -2510,15 +2534,24 @@ static int run_q4_batch_impl(
 
         // Batched MoE: BF16 router + shared_expert_gate
         if (do_profile) { ts_rtr[l][0] = ts_idx; TS_MARK(); }
-        [enc setComputePipelineState:h.psoRouterBf16];
+        uint64_t b_a = q4_push_uniform(u_ptr, u_gpu, &u_cur, &B, sizeof(uint32_t));
         [h.argTable setAddress:L->router_gate_bf16 atIndex:0];
         [h.argTable setAddress:L->shared_expert_gate.weight atIndex:1];
         [h.argTable setAddress:L->shared_expert_gate.scales atIndex:2];
         [h.argTable setAddress:h.batchXBuf.gpuAddress atIndex:3];
         [h.argTable setAddress:h.batchRouterLogitsBuf.gpuAddress atIndex:4];
         [h.argTable setAddress:h.batchSharedGateBuf.gpuAddress atIndex:5];
-        [enc setArgumentTable:h.argTable];
-        [enc dispatchThreadgroups:MTLSizeMake(65, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (B <= 64u) {
+            [enc setComputePipelineState:h.psoRouterBf16];
+            [enc setArgumentTable:h.argTable];
+            [enc dispatchThreadgroups:MTLSizeMake(65, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            [h.argTable setAddress:b_a atIndex:6];
+            [enc setComputePipelineState:h.psoBatchRouterBf16Sgmm];
+            [enc setArgumentTable:h.argTable];
+            [enc dispatchThreadgroups:MTLSizeMake(9, (B + 31u) / 32u, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
         q4_barrier(enc);
 
         // Top-8 + Route Bucket + BM=32 tile table
@@ -2533,7 +2566,6 @@ static int run_q4_batch_impl(
         [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         q4_barrier(enc);
 
-        uint64_t b_a = q4_push_uniform(u_ptr, u_gpu, &u_cur, &B, sizeof(uint32_t));
         [enc setComputePipelineState:h.psoBatchRouteBucket];
         [h.argTable setAddress:h.batchTopkIdsBuf.gpuAddress atIndex:0];
         [h.argTable setAddress:h.batchTopkWeightsBuf.gpuAddress atIndex:1];
