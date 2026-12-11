@@ -412,8 +412,25 @@ pub struct StreamDecoder<'a> {
     skip_special: bool,
 }
 
+fn qwen4_preserved_structural_tag(token_id: u32) -> Option<&'static str> {
+    match token_id {
+        QWEN4_TOKEN_THINK_OPEN => Some("<think>"),
+        QWEN4_TOKEN_THINK_CLOSE => Some("</think>"),
+        QWEN4_TOKEN_TOOL_CALL_OPEN => Some("<tool_call>"),
+        QWEN4_TOKEN_TOOL_CALL_CLOSE => Some("</tool_call>"),
+        _ => None,
+    }
+}
+
 impl<'a> StreamDecoder<'a> {
     pub fn push(&mut self, token_id: u32) -> Result<String> {
+        if self.tokenizer.profile() == ModelProfile::Qwen4 {
+            if let Some(tag) = qwen4_preserved_structural_tag(token_id) {
+                let mut out = self.flush()?;
+                out.push_str(tag);
+                return Ok(out);
+            }
+        }
         self.pending.push(token_id);
         let piece = self.tokenizer.decode(&self.pending, self.skip_special)?;
         if piece.is_empty() {
@@ -673,5 +690,85 @@ mod tests {
             streamed.push_str(&dec.flush().expect("stream flush"));
             assert_eq!(streamed, expected, "mismatch for sample: {text:?}");
         }
+    }
+
+    #[test]
+    fn qwen4_stream_decoder_preserves_special_think_and_tool_tags_while_skipping_eos() {
+        let tmp = TempRepo::new("qwen4_special_tags");
+        let target_dir = tmp.root.join("backing_qwen4");
+        fs::create_dir_all(&target_dir).unwrap();
+        let tok_json = r#"{
+  "version": "1.0",
+  "truncation": null,
+  "padding": null,
+  "added_tokens": [
+    {"id": 248044, "content": "<|endoftext|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    {"id": 248045, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    {"id": 248046, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    {"id": 248058, "content": "<tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    {"id": 248059, "content": "</tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    {"id": 248068, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    {"id": 248069, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+  ],
+  "normalizer": null,
+  "pre_tokenizer": {"type": "Whitespace"},
+  "post_processor": null,
+  "decoder": null,
+  "model": {
+    "type": "WordLevel",
+    "vocab": {
+      "thought": 0,
+      "506": 1,
+      "fn_body": 2,
+      "<|endoftext|>": 248044,
+      "<|im_start|>": 248045,
+      "<|im_end|>": 248046,
+      "<tool_call>": 248058,
+      "</tool_call>": 248059,
+      "<think>": 248068,
+      "</think>": 248069
+    },
+    "unk_token": "thought"
+  }
+}"#;
+        fs::write(target_dir.join("tokenizer.json"), tok_json).unwrap();
+        fs::write(
+            target_dir.join("config.json"),
+            r#"{"model_type": "qwen4_moe", "eos_token_id": [248046, 248044]}"#,
+        )
+        .unwrap();
+        let link = tmp.root.join("models").join("qwen4-test");
+        symlink(&target_dir, &link).unwrap();
+
+        let tok = ModelTokenizer::from_model_name(&tmp.root, "qwen4-test").expect("load qwen4");
+        assert_eq!(tok.profile(), ModelProfile::Qwen4);
+
+        let stream_ids = [
+            QWEN4_TOKEN_IM_START,
+            QWEN4_TOKEN_THINK_OPEN,
+            0, // "thought"
+            QWEN4_TOKEN_THINK_CLOSE,
+            1, // "506"
+            QWEN4_TOKEN_TOOL_CALL_OPEN,
+            2, // "fn_body"
+            QWEN4_TOKEN_TOOL_CALL_CLOSE,
+            QWEN4_TOKEN_IM_END,
+            QWEN4_TOKEN_ENDOFTEXT,
+        ];
+
+        // Confirm raw skip_special=true WOULD have stripped all 4 structural tags
+        assert_eq!(tok.decode(&stream_ids, true).unwrap(), "thought 506 fn_body");
+
+        // Confirm StreamDecoder preserves all 4 structural tags while still skipping control/EOS tokens
+        let mut dec = tok.stream_decoder();
+        let mut out = String::new();
+        for &id in &stream_ids {
+            out.push_str(&dec.push(id).unwrap());
+        }
+        out.push_str(&dec.flush().unwrap());
+        assert_eq!(
+            out,
+            "<think>thought</think>506<tool_call>fn_body</tool_call>"
+        );
     }
 }
