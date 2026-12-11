@@ -1,4 +1,5 @@
 use crate::chat_template::ToolDefinition;
+use crate::profile::ModelProfile;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,6 +29,7 @@ pub struct ParsedToolCallFunction {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedAssistantOutput {
     pub content: Option<String>,
+    pub reasoning_content: Option<String>,
     pub tool_calls: Vec<ParsedToolCall>,
 }
 
@@ -86,7 +88,7 @@ fn find_param_type<'a>(
 }
 
 /// Strip exactly one leading newline and one trailing newline from XML parameter content,
-/// matching Qwen3-Coder's `<parameter=name>\nVALUE\n</parameter>` format while preserving
+/// matching Qwen3-Coder & Qwen4's `<parameter=name>\nVALUE\n</parameter>` format while preserving
 /// intentional multi-line indentation and blank lines inside code!
 fn strip_boundary_newlines(s: &str) -> &str {
     let s = s.strip_prefix('\n').unwrap_or(s);
@@ -99,7 +101,7 @@ fn parse_single_tool_call_body(body: &str, tools: &[ToolDefinition]) -> Option<P
         return None;
     }
 
-    // Format 1: Native Qwen3-Coder XML format:
+    // Format 1: Native Qwen3-Coder / Qwen4 XML format:
     // <function=name>
     // <parameter=k>
     // value
@@ -171,15 +173,105 @@ fn parse_single_tool_call_body(body: &str, tools: &[ToolDefinition]) -> Option<P
 }
 
 /// Parses a complete assistant response into optional natural-language `content` and
-/// structured OpenAI `tool_calls`.
+/// structured OpenAI `tool_calls` (Qwen3-Coder default).
 ///
 /// Supports both `<tool_call><function=...>...</function></tool_call>`, bare
 /// `<function=...>...</function>` (with optional trailing `</tool_call>`, a known
 /// Qwen3-Coder-30B-A3B output pattern), and fallback JSON `<tool_call>{...}</tool_call>`.
 pub fn parse_assistant_output(raw: &str, tools: &[ToolDefinition]) -> ParsedAssistantOutput {
+    parse_assistant_output_for_profile(ModelProfile::Qwen3Coder, raw, tools, false)
+}
+
+/// Profile-aware assistant output parser supporting Qwen4's `<think>...</think>` reasoning
+/// blocks (including prompt-prefilled `<think>` when `start_in_thinking` is true) and XML tool calls.
+pub fn parse_assistant_output_for_profile(
+    profile: ModelProfile,
+    raw: &str,
+    tools: &[ToolDefinition],
+    start_in_thinking: bool,
+) -> ParsedAssistantOutput {
+    let (reasoning_content, body) = match profile {
+        ModelProfile::Qwen3Coder => (None, raw),
+        ModelProfile::Qwen4 => split_qwen4_thinking(raw, start_in_thinking),
+    };
+
+    if tools.is_empty() {
+        let content = if body.is_empty() && reasoning_content.is_some() {
+            None
+        } else {
+            Some(body.to_string())
+        };
+        return ParsedAssistantOutput {
+            content,
+            reasoning_content,
+            tool_calls: Vec::new(),
+        };
+    }
+
+    let mut parsed = parse_xml_tool_calls(body, tools);
+    parsed.reasoning_content = reasoning_content;
+    if parsed.tool_calls.is_empty()
+        && parsed.content.as_deref() == Some("")
+        && parsed.reasoning_content.is_some()
+    {
+        parsed.content = None;
+    }
+    parsed
+}
+
+fn split_qwen4_thinking(raw: &str, start_in_thinking: bool) -> (Option<String>, &str) {
+    if start_in_thinking {
+        let stripped = raw.strip_prefix("<think>").unwrap_or(raw);
+        if let Some(close_idx) = stripped.find("</think>") {
+            let reasoning = stripped[..close_idx].trim();
+            let rest = &stripped[close_idx + "</think>".len()..];
+            let rc = if reasoning.is_empty() {
+                None
+            } else {
+                Some(reasoning.to_string())
+            };
+            (rc, rest)
+        } else {
+            let reasoning = stripped.trim();
+            let rc = if reasoning.is_empty() {
+                None
+            } else {
+                Some(reasoning.to_string())
+            };
+            (rc, "")
+        }
+    } else {
+        let trimmed_start = raw.trim_start();
+        if let Some(after_open) = trimmed_start.strip_prefix("<think>") {
+            if let Some(close_idx) = after_open.find("</think>") {
+                let reasoning = after_open[..close_idx].trim();
+                let rest = &after_open[close_idx + "</think>".len()..];
+                let rc = if reasoning.is_empty() {
+                    None
+                } else {
+                    Some(reasoning.to_string())
+                };
+                (rc, rest)
+            } else {
+                let reasoning = after_open.trim();
+                let rc = if reasoning.is_empty() {
+                    None
+                } else {
+                    Some(reasoning.to_string())
+                };
+                (rc, "")
+            }
+        } else {
+            (None, raw)
+        }
+    }
+}
+
+fn parse_xml_tool_calls(raw: &str, tools: &[ToolDefinition]) -> ParsedAssistantOutput {
     if !raw.contains("<tool_call>") && !raw.contains("<function=") {
         return ParsedAssistantOutput {
             content: Some(raw.to_string()),
+            reasoning_content: None,
             tool_calls: Vec::new(),
         };
     }
@@ -236,6 +328,7 @@ pub fn parse_assistant_output(raw: &str, tools: &[ToolDefinition]) -> ParsedAssi
     if tool_calls.is_empty() {
         return ParsedAssistantOutput {
             content: Some(raw.to_string()),
+            reasoning_content: None,
             tool_calls: Vec::new(),
         };
     }
@@ -247,6 +340,7 @@ pub fn parse_assistant_output(raw: &str, tools: &[ToolDefinition]) -> ParsedAssi
         } else {
             Some(trimmed.to_string())
         },
+        reasoning_content: None,
         tool_calls,
     }
 }
@@ -268,6 +362,7 @@ fn find_next_tool_open(s: &str) -> Option<(usize, bool)> {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamParseEvent {
+    ReasoningDelta(String),
     ContentDelta(String),
     ToolCall {
         index: usize,
@@ -275,14 +370,25 @@ pub enum StreamParseEvent {
     },
 }
 
-/// Incremental streaming parser for OpenAI SSE responses with tool calling enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThinkState {
+    Disabled,
+    MaybeOpening,
+    InThinking,
+    Done,
+}
+
+/// Incremental streaming parser for OpenAI SSE responses supporting:
+/// - Qwen4 `<think>...</think>` reasoning deltas (`ReasoningDelta`), and
+/// - Qwen3-Coder / Qwen4 XML tool calls (`<tool_call><function=...>...</function></tool_call>`).
 ///
-/// Emits `ContentDelta` immediately for normal text, buffers any potential `<tool_call>`
-/// or `<function=` prefix so raw XML tags never leak to `delta.content`, and emits structured
-/// `ToolCall` events as each `</tool_call>` or `</function>` completes.
+/// Emits `ReasoningDelta` / `ContentDelta` immediately while holding back partial tag prefixes
+/// so raw `</think>`, `<tool_call>`, or `<function=` tags never leak into deltas.
 pub struct StreamingToolCallParser {
     tools: Vec<ToolDefinition>,
     tools_enabled: bool,
+    think_state: ThinkState,
+    think_buf: String,
     buf: String,
     in_tool_call: bool,
     in_bare_fn: bool,
@@ -291,11 +397,33 @@ pub struct StreamingToolCallParser {
 }
 
 impl StreamingToolCallParser {
+    /// Creates a Qwen3-Coder streaming tool-call parser (thinking disabled).
     pub fn new(tools: Vec<ToolDefinition>) -> Self {
+        Self::for_profile(ModelProfile::Qwen3Coder, tools, false)
+    }
+
+    /// Creates a profile-aware streaming parser (with Qwen4 `<think>...</think>` handling).
+    pub fn for_profile(
+        profile: ModelProfile,
+        tools: Vec<ToolDefinition>,
+        start_in_thinking: bool,
+    ) -> Self {
         let tools_enabled = !tools.is_empty();
+        let think_state = match profile {
+            ModelProfile::Qwen3Coder => ThinkState::Disabled,
+            ModelProfile::Qwen4 => {
+                if start_in_thinking {
+                    ThinkState::InThinking
+                } else {
+                    ThinkState::MaybeOpening
+                }
+            }
+        };
         Self {
             tools,
             tools_enabled,
+            think_state,
+            think_buf: String::new(),
             buf: String::new(),
             in_tool_call: false,
             in_bare_fn: false,
@@ -309,15 +437,77 @@ impl StreamingToolCallParser {
     }
 
     pub fn push(&mut self, text: &str) -> Vec<StreamParseEvent> {
-        if !self.tools_enabled {
-            if text.is_empty() {
-                return Vec::new();
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+
+        match self.think_state {
+            ThinkState::Disabled | ThinkState::Done => {
+                self.push_body(text, &mut events);
             }
-            return vec![StreamParseEvent::ContentDelta(text.to_string())];
+            ThinkState::MaybeOpening => {
+                self.think_buf.push_str(text);
+                let trimmed = self.think_buf.trim_start();
+                if trimmed.is_empty() {
+                    return events;
+                }
+                if let Some(after_open) = trimmed.strip_prefix("<think>") {
+                    let remainder = after_open.to_string();
+                    self.think_buf.clear();
+                    self.think_state = ThinkState::InThinking;
+                    if !remainder.is_empty() {
+                        self.push_thinking(&remainder, &mut events);
+                    }
+                } else if "<think>".starts_with(trimmed) {
+                    // Wait for more bytes to see if `<think>` completes.
+                } else {
+                    let body = std::mem::take(&mut self.think_buf);
+                    self.think_state = ThinkState::Done;
+                    self.push_body(&body, &mut events);
+                }
+            }
+            ThinkState::InThinking => {
+                self.push_thinking(text, &mut events);
+            }
+        }
+
+        events
+    }
+
+    fn push_thinking(&mut self, text: &str, events: &mut Vec<StreamParseEvent>) {
+        self.think_buf.push_str(text);
+        if let Some(close_idx) = self.think_buf.find("</think>") {
+            let reasoning = self.think_buf[..close_idx].to_string();
+            let rest = self.think_buf[close_idx + "</think>".len()..].to_string();
+            self.think_buf.clear();
+            self.think_state = ThinkState::Done;
+            if !reasoning.is_empty() {
+                events.push(StreamParseEvent::ReasoningDelta(reasoning));
+            }
+            if !rest.is_empty() {
+                self.push_body(&rest, events);
+            }
+        } else {
+            let hold = longest_tag_prefix_suffix(&self.think_buf, "</think>");
+            let safe_len = self.think_buf.len() - hold;
+            if safe_len > 0 {
+                let emit = self.think_buf[..safe_len].to_string();
+                self.think_buf.drain(..safe_len);
+                events.push(StreamParseEvent::ReasoningDelta(emit));
+            }
+        }
+    }
+
+    fn push_body(&mut self, text: &str, events: &mut Vec<StreamParseEvent>) {
+        if !self.tools_enabled {
+            if !text.is_empty() {
+                events.push(StreamParseEvent::ContentDelta(text.to_string()));
+            }
+            return;
         }
 
         self.buf.push_str(text);
-        let mut events = Vec::new();
 
         loop {
             if !self.in_tool_call {
@@ -393,12 +583,23 @@ impl StreamingToolCallParser {
                 break;
             }
         }
-
-        events
     }
 
     pub fn finish(&mut self) -> Vec<StreamParseEvent> {
         let mut events = Vec::new();
+        if !self.think_buf.is_empty() {
+            let rem = std::mem::take(&mut self.think_buf);
+            match self.think_state {
+                ThinkState::InThinking => {
+                    events.push(StreamParseEvent::ReasoningDelta(rem));
+                }
+                ThinkState::MaybeOpening => {
+                    self.think_state = ThinkState::Done;
+                    self.push_body(&rem, &mut events);
+                }
+                ThinkState::Disabled | ThinkState::Done => {}
+            }
+        }
         if !self.buf.is_empty() {
             if self.in_tool_call {
                 if let Some(call) = parse_single_tool_call_body(&self.buf, &self.tools) {
