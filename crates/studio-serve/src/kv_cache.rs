@@ -123,6 +123,43 @@ impl PrefixKvManager {
         (matched, cached_tokens, parent_hash)
     }
 
+    /// Match the longest cached prefix of `prompt_tokens`, returning both the matched physical
+    /// block IDs and the chained `block_hash` at each matched 16-token block boundary.
+    ///
+    /// Leaves at least 1 uncached token at the end so prefill always produces final-token logits.
+    /// Every returned block has its `ref_count` incremented!
+    pub fn match_prefix_with_hashes(&mut self, prompt_tokens: &[u32]) -> (Vec<u32>, Vec<u128>) {
+        if prompt_tokens.len() <= KV_BLOCK_SIZE {
+            return (Vec::new(), Vec::new());
+        }
+        let max_full_blocks = (prompt_tokens.len() - 1) / KV_BLOCK_SIZE;
+        let mut matched = Vec::with_capacity(max_full_blocks);
+        let mut hashes = Vec::with_capacity(max_full_blocks);
+        let mut parent_hash = 0u128;
+
+        for blk_idx in 0..max_full_blocks {
+            let start = blk_idx * KV_BLOCK_SIZE;
+            let mut toks = [0u32; KV_BLOCK_SIZE];
+            toks.copy_from_slice(&prompt_tokens[start..start + KV_BLOCK_SIZE]);
+            let key = BlockKey {
+                parent_hash,
+                tokens: toks,
+            };
+            let Some(&phys_id) = self.prefix_table.get(&key) else {
+                break;
+            };
+            let b = &mut self.blocks[phys_id as usize];
+            b.ref_count += 1;
+            self.clock += 1;
+            b.lru_stamp = self.clock;
+            parent_hash = b.block_hash;
+            matched.push(phys_id);
+            hashes.push(parent_hash);
+        }
+
+        (matched, hashes)
+    }
+
     /// Allocate `count` fresh physical blocks (evicting LRU unreferenced cached blocks if needed).
     /// Returned blocks have `ref_count = 1`.
     pub fn allocate_blocks(&mut self, count: usize) -> Result<Vec<u32>> {

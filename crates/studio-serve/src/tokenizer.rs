@@ -1,3 +1,4 @@
+use crate::profile::ModelProfile;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::{HashSet, VecDeque};
@@ -13,10 +14,20 @@ pub const TOKEN_IM_END: u32 = 151_645;
 pub const TOKEN_TOOL_CALL_OPEN: u32 = 151_657;
 pub const TOKEN_TOOL_CALL_CLOSE: u32 = 151_658;
 
+pub const QWEN4_TOKEN_ENDOFTEXT: u32 = 248_044;
+pub const QWEN4_TOKEN_IM_START: u32 = 248_045;
+pub const QWEN4_TOKEN_IM_END: u32 = 248_046;
+pub const QWEN4_TOKEN_TOOL_CALL_OPEN: u32 = 248_058;
+pub const QWEN4_TOKEN_TOOL_CALL_CLOSE: u32 = 248_059;
+pub const QWEN4_TOKEN_TOOL_RESPONSE_OPEN: u32 = 248_066;
+pub const QWEN4_TOKEN_TOOL_RESPONSE_CLOSE: u32 = 248_067;
+pub const QWEN4_TOKEN_THINK_OPEN: u32 = 248_068;
+pub const QWEN4_TOKEN_THINK_CLOSE: u32 = 248_069;
+
 #[derive(Debug, Deserialize)]
 struct GenerationConfig {
     #[serde(default)]
-    eos_token_id: EosTokenIds,
+    eos_token_id: Option<EosTokenIds>,
     #[serde(default = "default_temp")]
     temperature: f32,
     #[serde(default = "default_top_p")]
@@ -25,6 +36,24 @@ struct GenerationConfig {
     top_k: usize,
     #[serde(default = "default_rep_penalty")]
     repetition_penalty: f32,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct TextConfigMeta {
+    #[serde(default)]
+    model_type: Option<String>,
+    #[serde(default)]
+    eos_token_id: Option<EosTokenIds>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ModelConfigMeta {
+    #[serde(default)]
+    model_type: Option<String>,
+    #[serde(default)]
+    eos_token_id: Option<EosTokenIds>,
+    #[serde(default)]
+    text_config: Option<TextConfigMeta>,
 }
 
 fn default_temp() -> f32 {
@@ -40,16 +69,23 @@ fn default_rep_penalty() -> f32 {
     1.05
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(untagged)]
 enum EosTokenIds {
     Single(u32),
     Multiple(Vec<u32>),
 }
 
-impl Default for EosTokenIds {
-    fn default() -> Self {
-        Self::Multiple(vec![TOKEN_IM_END, TOKEN_ENDOFTEXT])
+impl EosTokenIds {
+    fn extend_into(&self, dst: &mut HashSet<u32>) {
+        match self {
+            EosTokenIds::Single(id) => {
+                dst.insert(*id);
+            }
+            EosTokenIds::Multiple(ids) => {
+                dst.extend(ids.iter().copied());
+            }
+        }
     }
 }
 
@@ -70,18 +106,59 @@ struct PrefixTokEntry {
     offsets: Vec<(usize, usize)>,
 }
 
-pub struct Qwen3Tokenizer {
+/// Model-agnostic HuggingFace BPE tokenizer loaded exclusively via a validated
+/// `./models/<name>` symlink.
+///
+/// Populates `eos_token_ids` strictly from the model's `generation_config.json` / `config.json`
+/// and detects the serving [`ModelProfile`] from `config.json`.
+pub struct ModelTokenizer {
     inner: Tokenizer,
+    model_name: String,
+    profile: ModelProfile,
     eos_token_ids: HashSet<u32>,
     defaults: DefaultGenParams,
     prefix_cache: Mutex<VecDeque<PrefixTokEntry>>,
 }
 
-impl Qwen3Tokenizer {
-    /// Load tokenizer directly through the mandatory `./models/qwen3-coder-30b-a3b-4bit` symlink.
+/// Backward-compatible type alias for existing Qwen3 call sites (`studio-cli`, tests).
+pub type Qwen3Tokenizer = ModelTokenizer;
+
+fn validate_model_name(model_name: &str) -> Result<()> {
+    if model_name.is_empty()
+        || model_name == "."
+        || model_name == ".."
+        || model_name.contains('/')
+        || model_name.contains('\\')
+        || model_name.contains('\0')
+    {
+        bail!(
+            "invalid model name '{model_name}': must be a single directory name under ./models/"
+        );
+    }
+    Ok(())
+}
+
+impl ModelTokenizer {
+    /// Load tokenizer directly through the default Qwen3 `./models/qwen3-coder-30b-a3b-4bit` symlink.
     pub fn from_repo_root(repo_root: &Path) -> Result<Self> {
-        let model_link = repo_root.join(QWEN3_CODER_30B_A3B_MODEL_LINK);
-        let meta = fs::symlink_metadata(&model_link)
+        let default_name = QWEN3_CODER_30B_A3B_MODEL_LINK
+            .strip_prefix("models/")
+            .unwrap_or(QWEN3_CODER_30B_A3B_MODEL_LINK);
+        Self::from_model_name(repo_root, default_name)
+    }
+
+    /// Load tokenizer through a validated `./models/<model_name>` symlink relative to `repo_root`.
+    ///
+    /// Enforces the zero-config symlink contract and reads `eos_token_ids` strictly from the
+    /// model's `generation_config.json` / `config.json`.
+    pub fn from_model_name(repo_root: &Path, model_name: &str) -> Result<Self> {
+        validate_model_name(model_name)?;
+        let model_link = repo_root.join("models").join(model_name);
+        Self::from_validated_symlink(&model_link, model_name)
+    }
+
+    fn from_validated_symlink(model_link: &Path, model_name: &str) -> Result<Self> {
+        let meta = fs::symlink_metadata(model_link)
             .with_context(|| format!("missing model symlink at {}", model_link.display()))?;
         if !meta.file_type().is_symlink() {
             bail!(
@@ -89,10 +166,31 @@ impl Qwen3Tokenizer {
                 model_link.display()
             );
         }
+        let resolved = fs::canonicalize(model_link).with_context(|| {
+            format!("model symlink '{}' is broken", model_link.display())
+        })?;
+        if !resolved.is_dir() {
+            bail!(
+                "model symlink '{}' does not resolve to a directory",
+                model_link.display()
+            );
+        }
 
         let tok_path = model_link.join("tokenizer.json");
         let inner = Tokenizer::from_file(&tok_path)
             .map_err(|e| anyhow::anyhow!("failed to load {}: {e}", tok_path.display()))?;
+
+        let cfg_path = model_link.join("config.json");
+        let model_cfg: Option<ModelConfigMeta> = if cfg_path.exists() {
+            let raw = fs::read_to_string(&cfg_path)
+                .with_context(|| format!("failed to read {}", cfg_path.display()))?;
+            Some(
+                serde_json::from_str(&raw)
+                    .with_context(|| format!("failed to parse {}", cfg_path.display()))?,
+            )
+        } else {
+            None
+        };
 
         let gen_path = model_link.join("generation_config.json");
         let gen_cfg: GenerationConfig = if gen_path.exists() {
@@ -102,7 +200,7 @@ impl Qwen3Tokenizer {
                 .with_context(|| format!("failed to parse {}", gen_path.display()))?
         } else {
             GenerationConfig {
-                eos_token_id: EosTokenIds::default(),
+                eos_token_id: None,
                 temperature: default_temp(),
                 top_p: default_top_p(),
                 top_k: default_top_k(),
@@ -110,23 +208,49 @@ impl Qwen3Tokenizer {
             }
         };
 
+        // Populate EOS token IDs strictly from generation_config.json / config.json.
+        // Never inject hardcoded Qwen3 EOS IDs into other models (e.g., Qwen4 uses 248046/248044).
         let mut eos_token_ids = HashSet::new();
-        match gen_cfg.eos_token_id {
-            EosTokenIds::Single(id) => {
-                eos_token_ids.insert(id);
+        if let Some(ref ids) = gen_cfg.eos_token_id {
+            ids.extend_into(&mut eos_token_ids);
+        }
+        if eos_token_ids.is_empty()
+            && let Some(ref cfg) = model_cfg
+        {
+            if let Some(ref ids) = cfg.eos_token_id {
+                ids.extend_into(&mut eos_token_ids);
             }
-            EosTokenIds::Multiple(ids) => {
-                for id in ids {
-                    eos_token_ids.insert(id);
-                }
+            if let Some(ref text_cfg) = cfg.text_config
+                && let Some(ref ids) = text_cfg.eos_token_id
+            {
+                ids.extend_into(&mut eos_token_ids);
             }
         }
-        // Always include standard Qwen3 stop tokens.
-        eos_token_ids.insert(TOKEN_IM_END);
-        eos_token_ids.insert(TOKEN_ENDOFTEXT);
+        if eos_token_ids.is_empty() {
+            bail!(
+                "no eos_token_id found in generation_config.json or config.json for model '{model_name}'"
+            );
+        }
+
+        let detected_profile = model_cfg
+            .as_ref()
+            .and_then(|c| {
+                c.model_type
+                    .as_deref()
+                    .and_then(ModelProfile::from_model_type)
+                    .or_else(|| {
+                        c.text_config
+                            .as_ref()
+                            .and_then(|tc| tc.model_type.as_deref())
+                            .and_then(ModelProfile::from_model_type)
+                    })
+            })
+            .unwrap_or_else(|| ModelProfile::from_model_name(model_name));
 
         Ok(Self {
             inner,
+            model_name: model_name.to_string(),
+            profile: detected_profile,
             eos_token_ids,
             defaults: DefaultGenParams {
                 temperature: gen_cfg.temperature,
@@ -138,6 +262,22 @@ impl Qwen3Tokenizer {
         })
     }
 
+    pub fn model_name(&self) -> &str {
+        &self.model_name
+    }
+
+    pub fn profile(&self) -> ModelProfile {
+        self.profile
+    }
+
+    pub fn eos_token_ids(&self) -> &HashSet<u32> {
+        &self.eos_token_ids
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.inner.get_vocab_size(true)
+    }
+
     pub fn defaults(&self) -> &DefaultGenParams {
         &self.defaults
     }
@@ -147,7 +287,7 @@ impl Qwen3Tokenizer {
     }
 
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
-        // HuggingFace Qwen2Tokenizer defaults to add_special_tokens=True (add_bos_token=False),
+        // HuggingFace Qwen tokenizers default to add_special_tokens=True (add_bos_token=False),
         // while recognizing added tokens like <|im_start|>, <|im_end|>, <tool_call> natively.
         let enc = self
             .inner
@@ -158,13 +298,17 @@ impl Qwen3Tokenizer {
 
     /// Exact prefix-cached BPE encoding for multi-turn prompts and long shared prefixes.
     ///
-    /// Reuses cached token IDs up to a proven isolated Qwen3 pre-tokenizer boundary
+    /// For Qwen3, reuses cached token IDs up to a proven isolated Qwen3 pre-tokenizer boundary
     /// (`\n` followed by an ASCII letter, `<`, or `/`), guaranteeing bit-for-bit identical
     /// token IDs to full `encode(text)` while cutting 32k warm-turn tokenization from ~35 ms to <0.5 ms.
+    /// For other profiles whose BPE split regex has not been proven identical, serves exact-match
+    /// cache hits and falls back to full `encode(text)` to guarantee bit-exact tokenization.
     pub fn encode_cached(&self, text: &str) -> Result<Vec<u32>> {
         if text.len() < PREFIX_TOK_MIN_BYTES {
             return self.encode(text);
         }
+
+        let allow_bpe_split = self.profile.uses_qwen3_bpe_split();
 
         // Fast lookup: check if an existing cached prompt shares a long byte prefix.
         let hit: Option<(Vec<u32>, Vec<(usize, usize)>, usize)> = {
@@ -186,7 +330,7 @@ impl Qwen3Tokenizer {
                     cache.push_front(entry);
                     return Ok(ids);
                 }
-                if best_common >= 512 {
+                if allow_bpe_split && best_common >= 512 {
                     let entry = &cache[idx];
                     if let Some((split_tok, byte_pos)) =
                         find_safe_bpe_split(&entry.offsets, text.as_bytes(), best_common)
@@ -263,7 +407,7 @@ impl Qwen3Tokenizer {
 /// trailing multi-byte UTF-8 sequences (ending in U+FFFD) until subsequent tokens complete
 /// the character.
 pub struct StreamDecoder<'a> {
-    tokenizer: &'a Qwen3Tokenizer,
+    tokenizer: &'a ModelTokenizer,
     pending: Vec<u32>,
     skip_special: bool,
 }
@@ -353,13 +497,128 @@ fn find_safe_bpe_split(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::symlink;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    struct TempRepo {
+        root: PathBuf,
+    }
+
+    impl TempRepo {
+        fn new(label: &str) -> Self {
+            let n = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "studio_serve_tok_{label}_{}_{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(root.join("models")).unwrap();
+            Self { root }
+        }
+    }
+
+    impl Drop for TempRepo {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn minimal_tokenizer_json() -> &'static str {
+        r#"{
+  "version": "1.0",
+  "truncation": null,
+  "padding": null,
+  "added_tokens": [
+    {"id": 248044, "content": "<|endoftext|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    {"id": 248046, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+  ],
+  "normalizer": null,
+  "pre_tokenizer": {"type": "Whitespace"},
+  "post_processor": null,
+  "decoder": null,
+  "model": {
+    "type": "WordLevel",
+    "vocab": {"hello": 0, "world": 1, "<|endoftext|>": 248044, "<|im_end|>": 248046},
+    "unk_token": "hello"
+  }
+}"#
+    }
+
+    #[test]
+    fn loads_qwen4_tokenizer_with_strict_eos_and_no_qwen3_bleed() {
+        let tmp = TempRepo::new("qwen4_eos");
+        let target_dir = tmp.root.join("backing_qwen4");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(target_dir.join("tokenizer.json"), minimal_tokenizer_json()).unwrap();
+        fs::write(
+            target_dir.join("config.json"),
+            r#"{
+                "model_type": "qwen4_moe",
+                "eos_token_id": [248046, 248044],
+                "text_config": {
+                    "model_type": "qwen4_moe_text",
+                    "eos_token_id": 248044,
+                    "vocab_size": 248320
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let link = tmp.root.join("models").join("qwen4-35b-a3b-4bit");
+        symlink(&target_dir, &link).unwrap();
+
+        let tok = ModelTokenizer::from_model_name(&tmp.root, "qwen4-35b-a3b-4bit")
+            .expect("load synthetic qwen4 tokenizer");
+        assert_eq!(tok.model_name(), "qwen4-35b-a3b-4bit");
+        assert_eq!(tok.profile(), ModelProfile::Qwen4);
+        assert!(tok.is_eos(QWEN4_TOKEN_IM_END));
+        assert!(tok.is_eos(QWEN4_TOKEN_ENDOFTEXT));
+        // Critical: Qwen3 EOS IDs MUST NOT be injected into Qwen4!
+        assert!(!tok.is_eos(TOKEN_IM_END));
+        assert!(!tok.is_eos(TOKEN_ENDOFTEXT));
+        assert_eq!(tok.eos_token_ids().len(), 2);
+    }
+
+    #[test]
+    fn rejects_non_symlink_path_traversal_and_missing_eos() {
+        let tmp = TempRepo::new("validation");
+
+        // Reject path traversal
+        assert!(ModelTokenizer::from_model_name(&tmp.root, "../escape").is_err());
+        assert!(ModelTokenizer::from_model_name(&tmp.root, "a/b").is_err());
+        assert!(ModelTokenizer::from_model_name(&tmp.root, "").is_err());
+
+        // Reject regular directory (not a symlink)
+        let regular_dir = tmp.root.join("models").join("not-a-symlink");
+        fs::create_dir_all(&regular_dir).unwrap();
+        fs::write(regular_dir.join("tokenizer.json"), minimal_tokenizer_json()).unwrap();
+        assert!(ModelTokenizer::from_model_name(&tmp.root, "not-a-symlink").is_err());
+
+        // Reject broken symlink
+        let broken_link = tmp.root.join("models").join("broken-model");
+        symlink(tmp.root.join("does-not-exist"), &broken_link).unwrap();
+        assert!(ModelTokenizer::from_model_name(&tmp.root, "broken-model").is_err());
+
+        // Reject missing EOS in both generation_config.json and config.json
+        let no_eos_dir = tmp.root.join("backing_no_eos");
+        fs::create_dir_all(&no_eos_dir).unwrap();
+        fs::write(no_eos_dir.join("tokenizer.json"), minimal_tokenizer_json()).unwrap();
+        fs::write(no_eos_dir.join("config.json"), r#"{"model_type": "qwen4_moe"}"#).unwrap();
+        let no_eos_link = tmp.root.join("models").join("no-eos-model");
+        symlink(&no_eos_dir, &no_eos_link).unwrap();
+        assert!(ModelTokenizer::from_model_name(&tmp.root, "no-eos-model").is_err());
+    }
 
     #[test]
     fn encode_cached_matches_full_encode_bit_for_bit() {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
         let tok = Qwen3Tokenizer::from_repo_root(repo_root).expect("load qwen3 tokenizer");
+        assert_eq!(tok.model_name(), "qwen3-coder-30b-a3b-4bit");
+        assert_eq!(tok.profile(), ModelProfile::Qwen3Coder);
 
         let mut base = String::from(
             "<|im_start|>system\nYou are a Rust systems engineer.\n<|im_end|>\n<|im_start|>user\n",

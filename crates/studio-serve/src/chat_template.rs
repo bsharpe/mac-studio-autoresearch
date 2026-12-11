@@ -1,3 +1,5 @@
+use crate::profile::ModelProfile;
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -21,6 +23,14 @@ impl MessageContent {
                 }
                 out
             }
+        }
+    }
+
+    /// Returns true if all parts are plain text (used by Qwen4's tool-result ordering rule).
+    fn is_text_only(&self) -> bool {
+        match self {
+            MessageContent::Text(_) => true,
+            MessageContent::Parts(parts) => parts.iter().all(|p| p.part_type == "text"),
         }
     }
 }
@@ -86,18 +96,104 @@ pub struct ToolDefinition {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct FunctionDefinition {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parameters: Option<Value>,
-    #[serde(rename = "return", default)]
+    #[serde(rename = "return", default, skip_serializing_if = "Option::is_none")]
     pub return_schema: Option<Value>,
+}
+
+/// Qwen4 reasoning effort levels matching `chat_template.jinja`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Qwen4ReasoningEffort {
+    XHigh,
+    High,
+    Low,
+    Off,
+}
+
+impl Qwen4ReasoningEffort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::XHigh => "xhigh",
+            Self::High => "high",
+            Self::Low => "low",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn thinking_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// Resolves `(enable_thinking, reasoning_effort)` per Qwen4's `chat_template.jinja` rules.
+    pub fn resolve(
+        enable_thinking: Option<bool>,
+        reasoning_effort: Option<&str>,
+    ) -> Result<Self> {
+        let parsed_effort = match reasoning_effort {
+            None => None,
+            Some("xhigh") => Some(Self::XHigh),
+            Some("high") => Some(Self::High),
+            Some("low") => Some(Self::Low),
+            Some("off") => Some(Self::Off),
+            Some(other) => {
+                bail!(
+                    "unexpected reasoning_effort '{other}': supported efforts are xhigh, high, low, and off"
+                );
+            }
+        };
+
+        match enable_thinking {
+            None => Ok(parsed_effort.unwrap_or(Self::High)),
+            Some(true) => {
+                if parsed_effort == Some(Self::Off) {
+                    bail!(
+                        "conflicting thinking settings: enable_thinking=true with reasoning_effort=off"
+                    );
+                }
+                Ok(parsed_effort.unwrap_or(Self::High))
+            }
+            Some(false) => {
+                if let Some(e) = parsed_effort
+                    && e != Self::Off
+                {
+                    bail!(
+                        "conflicting thinking settings: enable_thinking=false with reasoning_effort={}",
+                        e.as_str()
+                    );
+                }
+                Ok(Self::Off)
+            }
+        }
+    }
+}
+
+/// Template options for Qwen4 chat rendering.
+#[derive(Debug, Clone, Copy)]
+pub struct Qwen4TemplateOptions {
+    pub effort: Qwen4ReasoningEffort,
+    pub preserve_thinking: bool,
+}
+
+impl Default for Qwen4TemplateOptions {
+    fn default() -> Self {
+        Self {
+            effort: Qwen4ReasoningEffort::High,
+            preserve_thinking: true,
+        }
+    }
 }
 
 const DEFAULT_TOOL_SYSTEM_PROMPT: &str =
     "You are Qwen, a helpful AI assistant that can interact with a computer to solve tasks.";
 
 const TOOL_FORMAT_INSTRUCTIONS: &str = "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
+
+const QWEN4_TOOLS_HEADER: &str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+
+const QWEN4_TOOLS_FOOTER: &str = "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
 
 fn jinja_str(val: &Value) -> String {
     match val {
@@ -160,6 +256,21 @@ fn parse_tool_arguments(val: &Value) -> Map<String, Value> {
             }
         }
         _ => Map::new(),
+    }
+}
+
+/// Dispatch chat template rendering by [`ModelProfile`].
+pub fn render_chat_template(
+    profile: ModelProfile,
+    messages: &[ChatMessage],
+    tools: &[ToolDefinition],
+    add_generation_prompt: bool,
+) -> String {
+    match profile {
+        ModelProfile::Qwen3Coder => {
+            render_qwen3_chat_template(messages, tools, add_generation_prompt)
+        }
+        ModelProfile::Qwen4 => render_qwen4_chat_template(messages, tools, add_generation_prompt),
     }
 }
 
@@ -342,6 +453,199 @@ pub fn render_qwen3_chat_template(
 
     if add_generation_prompt {
         out.push_str("<|im_start|>assistant\n");
+    }
+
+    out
+}
+
+/// Renders messages and optional OpenAI tool definitions using the exact Qwen4
+/// `chat_template.jinja` shipped in `mlx-community/Qwen4-35B-A3B-4bit[-text]`.
+pub fn render_qwen4_chat_template(
+    messages: &[ChatMessage],
+    tools: &[ToolDefinition],
+    add_generation_prompt: bool,
+) -> String {
+    render_qwen4_chat_template_with_options(
+        messages,
+        &[],
+        tools,
+        add_generation_prompt,
+        Qwen4TemplateOptions::default(),
+    )
+}
+
+/// Renders Qwen4 chat messages with explicit reasoning effort, `preserve_thinking`, and optional
+/// per-message assistant `reasoning_content` strings (indexed parallel to `messages`).
+pub fn render_qwen4_chat_template_with_options(
+    messages: &[ChatMessage],
+    reasoning_per_msg: &[Option<String>],
+    tools: &[ToolDefinition],
+    add_generation_prompt: bool,
+    opts: Qwen4TemplateOptions,
+) -> String {
+    let mut out = String::with_capacity(1024);
+
+    // 1. Always emit leading system turn first with reasoning effort and optional JSON tools.
+    out.push_str("<|im_start|>system\nReasoning effort is set to ");
+    out.push_str(opts.effort.as_str());
+    out.push('.');
+    if !tools.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(QWEN4_TOOLS_HEADER);
+        for tool in tools {
+            let tool_json = serde_json::to_string(tool).unwrap_or_default();
+            out.push_str(&tool_json);
+            out.push('\n');
+        }
+        out.push_str(QWEN4_TOOLS_FOOTER);
+    }
+    out.push_str("<|im_end|>\n");
+
+    // 2. Sort contiguous text-only `tool` runs by matching `tool_call_id` against the preceding
+    //    assistant message's `tool_calls[].id` (exact `chat_template.jinja` lines 130-177).
+    let mut ordered_indices: Vec<usize> = Vec::with_capacity(messages.len());
+    let mut call_ids: Vec<String> = Vec::new();
+    let mut pending: Vec<(Option<usize>, usize)> = Vec::new();
+    let mut unresolved = false;
+
+    let flush_pending = |ordered: &mut Vec<usize>,
+                         pending: &mut Vec<(Option<usize>, usize)>,
+                         unresolved: &mut bool| {
+        if !*unresolved {
+            pending.sort_by_key(|&(pos, _)| pos.unwrap_or(usize::MAX));
+        }
+        for &(_, msg_idx) in pending.iter() {
+            ordered.push(msg_idx);
+        }
+        pending.clear();
+        *unresolved = false;
+    };
+
+    for (idx, msg) in messages.iter().enumerate() {
+        if msg.role != "tool" {
+            flush_pending(&mut ordered_indices, &mut pending, &mut unresolved);
+            if msg.role == "assistant" {
+                call_ids.clear();
+                if let Some(ref tcs) = msg.tool_calls {
+                    for tc in tcs {
+                        if let Some(ref id) = tc.id {
+                            call_ids.push(id.clone());
+                        }
+                    }
+                }
+            }
+            ordered_indices.push(idx);
+        } else {
+            if let Some(ref content) = msg.content
+                && !content.is_text_only()
+            {
+                unresolved = true;
+            }
+            let pos = msg
+                .tool_call_id
+                .as_deref()
+                .and_then(|cid| call_ids.iter().position(|id| id == cid));
+            if pos.is_none() {
+                unresolved = true;
+            }
+            pending.push((pos, idx));
+        }
+    }
+    flush_pending(&mut ordered_indices, &mut pending, &mut unresolved);
+
+    // 3. With preserve_thinking=false, reasoning survives only on and after the last user turn.
+    let last_user_pos: Option<usize> = if opts.preserve_thinking {
+        None
+    } else {
+        ordered_indices
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|&(_, &orig_idx)| messages[orig_idx].role == "user")
+            .map(|(ord_pos, _)| ord_pos)
+    };
+
+    // 4. Render messages (`developer` -> `system`).
+    for (ord_pos, &orig_idx) in ordered_indices.iter().enumerate() {
+        let msg = &messages[orig_idx];
+        let role = if msg.role == "developer" {
+            "system"
+        } else {
+            msg.role.as_str()
+        };
+
+        match role {
+            "system" | "user" => {
+                out.push_str("<|im_start|>");
+                out.push_str(role);
+                out.push('\n');
+                out.push_str(&msg.text_content());
+                out.push_str("<|im_end|>\n");
+            }
+            "assistant" => {
+                let reasoning = if !opts.preserve_thinking
+                    && last_user_pos.is_some_and(|lu| ord_pos < lu)
+                {
+                    ""
+                } else {
+                    reasoning_per_msg
+                        .get(orig_idx)
+                        .and_then(|r| r.as_deref())
+                        .map(str::trim)
+                        .unwrap_or("")
+                };
+                let content = msg.text_content();
+                let trimmed_content = content.trim();
+
+                out.push_str("<|im_start|>assistant\n<think>");
+                out.push_str(reasoning);
+                out.push_str("</think>");
+                out.push_str(trimmed_content);
+
+                if let Some(ref tcs) = msg.tool_calls {
+                    for tc in tcs {
+                        out.push_str("<tool_call>\n<function=");
+                        out.push_str(&tc.function.name);
+                        out.push_str(">\n");
+                        let args_map = parse_tool_arguments(&tc.function.arguments);
+                        for (arg_name, arg_val) in &args_map {
+                            out.push_str("<parameter=");
+                            out.push_str(arg_name);
+                            out.push_str(">\n");
+                            match arg_val {
+                                Value::String(s) => out.push_str(s),
+                                other => {
+                                    out.push_str(&serde_json::to_string(other).unwrap_or_default())
+                                }
+                            }
+                            out.push_str("\n</parameter>\n");
+                        }
+                        out.push_str("</function>\n</tool_call>");
+                    }
+                }
+                out.push_str("<|im_end|>\n");
+            }
+            "tool" => {
+                out.push_str("<|im_start|>tool\n");
+                out.push_str(&msg.text_content());
+                out.push_str("\n<|im_end|>\n");
+            }
+            other => {
+                out.push_str("<|im_start|>");
+                out.push_str(other);
+                out.push('\n');
+                out.push_str(&msg.text_content());
+                out.push_str("<|im_end|>\n");
+            }
+        }
+    }
+
+    // 5. Generation prompt.
+    if add_generation_prompt {
+        out.push_str("<|im_start|>assistant\n<think>");
+        if opts.effort == Qwen4ReasoningEffort::Off {
+            out.push_str("</think>");
+        }
     }
 
     out
