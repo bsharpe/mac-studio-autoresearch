@@ -2702,41 +2702,42 @@ kernel void q4_batch_moe_gate_up_sgmm_m32(
     bool a_ok = (am < n_tok);
     device const float* x_row = batch_x + (ulong)(a_ok ? sorted_tok[base_idx + c0 + am] : 0u) * (ulong)Q4_HIDDEN;
 
-    for (uint k_base = 0u; k_base < Q4_HIDDEN; k_base += 16u) {
-        if (a_ok) {
-            *(threadgroup float4*)(&As[am][a_col]) = *(device const float4*)(x_row + k_base + a_col);
-        } else {
-            *(threadgroup float4*)(&As[am][a_col]) = float4(0.0f);
-        }
-
-        uint k_g = k_base >> 6;
-        uint p0 = *w_ptr; w_ptr += 2u;
-        float2 sb0 = float2(sb_ptr[k_g]);
+    for (uint k_grp = 0u; k_grp < (Q4_HIDDEN >> 6); ++k_grp) {
+        float2 sb0 = float2(sb_ptr[k_grp]);
         float s = sb0.x, bi = sb0.y;
-        *(threadgroup float4*)(&Bs[wn][bk + 0u]) = fma(float4(float((p0>>0)&15u), float((p0>>4)&15u), float((p0>>8)&15u), float((p0>>12)&15u)), s, bi);
-        *(threadgroup float4*)(&Bs[wn][bk + 4u]) = fma(float4(float((p0>>16)&15u), float((p0>>20)&15u), float((p0>>24)&15u), float((p0>>28)&15u)), s, bi);
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint k_grp_base = k_grp << 6;
 
         #pragma unroll
-        for (uint ks = 0u; ks < 16u; ks += 8u) {
-            simdgroup_float8x8 a0, a1, b0, b1, b2, b3;
-            simdgroup_load(a0, &As[sg_m + 0u][ks], 20, ulong2(0, 0), false);
-            simdgroup_load(a1, &As[sg_m + 8u][ks], 20, ulong2(0, 0), false);
-            simdgroup_load(b0, &Bs[sg_n +  0u][ks], 20, ulong2(0, 0), true);
-            simdgroup_load(b1, &Bs[sg_n +  8u][ks], 20, ulong2(0, 0), true);
-            simdgroup_load(b2, &Bs[sg_n + 16u][ks], 20, ulong2(0, 0), true);
-            simdgroup_load(b3, &Bs[sg_n + 24u][ks], 20, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
-            simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
-            simdgroup_multiply_accumulate(acc02, a0, b2, acc02);
-            simdgroup_multiply_accumulate(acc03, a0, b3, acc03);
-            simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
-            simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
-            simdgroup_multiply_accumulate(acc12, a1, b2, acc12);
-            simdgroup_multiply_accumulate(acc13, a1, b3, acc13);
+        for (uint k_sub = 0u; k_sub < 64u; k_sub += 16u) {
+            uint k_base = k_grp_base + k_sub;
+            *(threadgroup float4*)(&As[am][a_col]) = a_ok ? *(device const float4*)(x_row + k_base + a_col) : float4(0.0f);
+
+            uint p0 = *w_ptr; w_ptr += 2u;
+            *(threadgroup float4*)(&Bs[wn][bk + 0u]) = fma(float4(float((p0>>0)&15u), float((p0>>4)&15u), float((p0>>8)&15u), float((p0>>12)&15u)), s, bi);
+            *(threadgroup float4*)(&Bs[wn][bk + 4u]) = fma(float4(float((p0>>16)&15u), float((p0>>20)&15u), float((p0>>24)&15u), float((p0>>28)&15u)), s, bi);
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint ks = 0u; ks < 16u; ks += 8u) {
+                simdgroup_float8x8 a0, a1, b0, b1, b2, b3;
+                simdgroup_load(a0, &As[sg_m + 0u][ks], 20, ulong2(0, 0), false);
+                simdgroup_load(a1, &As[sg_m + 8u][ks], 20, ulong2(0, 0), false);
+                simdgroup_load(b0, &Bs[sg_n +  0u][ks], 20, ulong2(0, 0), true);
+                simdgroup_load(b1, &Bs[sg_n +  8u][ks], 20, ulong2(0, 0), true);
+                simdgroup_load(b2, &Bs[sg_n + 16u][ks], 20, ulong2(0, 0), true);
+                simdgroup_load(b3, &Bs[sg_n + 24u][ks], 20, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+                simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+                simdgroup_multiply_accumulate(acc02, a0, b2, acc02);
+                simdgroup_multiply_accumulate(acc03, a0, b3, acc03);
+                simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+                simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+                simdgroup_multiply_accumulate(acc12, a1, b2, acc12);
+                simdgroup_multiply_accumulate(acc13, a1, b3, acc13);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     uint lane = tid & 31u;
@@ -2870,63 +2871,118 @@ kernel void q4_batch_moe_down_sgmm_m32(
     bool a_ok = (am < n_tok);
     device const float* act_row = batch_moe_act + (ulong)(base_idx + c0 + (a_ok ? am : 0u)) * (ulong)Q4_MOE_INTER;
 
-    for (uint k_base = 0u; k_base < Q4_MOE_INTER; k_base += 16u) {
-        if (a_ok) {
-            *(threadgroup float4*)(&As[am][a_col]) = *(device const float4*)(act_row + k_base + a_col);
-        } else {
-            *(threadgroup float4*)(&As[am][a_col]) = float4(0.0f);
-        }
-
-        uint k_g = k_base >> 6;
-        uint p0 = *w_ptr; w_ptr += 2u;
-        float2 sb0 = float2(sb_ptr[k_g]);
+    #pragma unroll
+    for (uint k_grp = 0u; k_grp < (Q4_MOE_INTER >> 6); ++k_grp) {
+        float2 sb0 = float2(sb_ptr[k_grp]);
         float s = sb0.x, bi = sb0.y;
-        *(threadgroup float4*)(&Bs[wn][bk + 0u]) = fma(float4(float((p0>>0)&15u), float((p0>>4)&15u), float((p0>>8)&15u), float((p0>>12)&15u)), s, bi);
-        *(threadgroup float4*)(&Bs[wn][bk + 4u]) = fma(float4(float((p0>>16)&15u), float((p0>>20)&15u), float((p0>>24)&15u), float((p0>>28)&15u)), s, bi);
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint k_grp_base = k_grp << 6;
 
         #pragma unroll
-        for (uint ks = 0u; ks < 16u; ks += 8u) {
-            simdgroup_float8x8 a0, a1, b0, b1, b2, b3;
-            simdgroup_load(a0, &As[sg_m + 0u][ks], 20, ulong2(0, 0), false);
-            simdgroup_load(a1, &As[sg_m + 8u][ks], 20, ulong2(0, 0), false);
-            simdgroup_load(b0, &Bs[sg_n +  0u][ks], 20, ulong2(0, 0), true);
-            simdgroup_load(b1, &Bs[sg_n +  8u][ks], 20, ulong2(0, 0), true);
-            simdgroup_load(b2, &Bs[sg_n + 16u][ks], 20, ulong2(0, 0), true);
-            simdgroup_load(b3, &Bs[sg_n + 24u][ks], 20, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
-            simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
-            simdgroup_multiply_accumulate(acc02, a0, b2, acc02);
-            simdgroup_multiply_accumulate(acc03, a0, b3, acc03);
-            simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
-            simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
-            simdgroup_multiply_accumulate(acc12, a1, b2, acc12);
-            simdgroup_multiply_accumulate(acc13, a1, b3, acc13);
+        for (uint k_sub = 0u; k_sub < 64u; k_sub += 16u) {
+            uint k_base = k_grp_base + k_sub;
+            *(threadgroup float4*)(&As[am][a_col]) = a_ok ? *(device const float4*)(act_row + k_base + a_col) : float4(0.0f);
+
+            uint p0 = *w_ptr; w_ptr += 2u;
+            *(threadgroup float4*)(&Bs[wn][bk + 0u]) = fma(float4(float((p0>>0)&15u), float((p0>>4)&15u), float((p0>>8)&15u), float((p0>>12)&15u)), s, bi);
+            *(threadgroup float4*)(&Bs[wn][bk + 4u]) = fma(float4(float((p0>>16)&15u), float((p0>>20)&15u), float((p0>>24)&15u), float((p0>>28)&15u)), s, bi);
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint ks = 0u; ks < 16u; ks += 8u) {
+                simdgroup_float8x8 a0, a1, b0, b1, b2, b3;
+                simdgroup_load(a0, &As[sg_m + 0u][ks], 20, ulong2(0, 0), false);
+                simdgroup_load(a1, &As[sg_m + 8u][ks], 20, ulong2(0, 0), false);
+                simdgroup_load(b0, &Bs[sg_n +  0u][ks], 20, ulong2(0, 0), true);
+                simdgroup_load(b1, &Bs[sg_n +  8u][ks], 20, ulong2(0, 0), true);
+                simdgroup_load(b2, &Bs[sg_n + 16u][ks], 20, ulong2(0, 0), true);
+                simdgroup_load(b3, &Bs[sg_n + 24u][ks], 20, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+                simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+                simdgroup_multiply_accumulate(acc02, a0, b2, acc02);
+                simdgroup_multiply_accumulate(acc03, a0, b3, acc03);
+                simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+                simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+                simdgroup_multiply_accumulate(acc12, a1, b2, acc12);
+                simdgroup_multiply_accumulate(acc13, a1, b3, acc13);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    uint lane = tid & 31u;
-    uint r_lane = ((lane >> 1) & 3u) | ((lane >> 2) & 4u);
-    uint c_lane = ((lane & 1u) << 1) | ((lane >> 1) & 4u);
+    // Coalesced 256-byte (2 full cache lines!) epilogue: reuse dead As for metadata + Bs as C_stage[16][64]!
+    if (tid < n_tok) {
+        uint sidx = base_idx + c0 + tid;
+        As[tid][0] = as_type<float>(sorted_tok[sidx]);
+        As[tid][1] = as_type<float>(sorted_slot[sidx]);
+        As[tid][2] = sorted_weight[sidx];
+    }
 
-    #define Q4_ST_DN(acc_m, rm_off, rn_off) do { \
-        uint _lm = sg_m + (rm_off) + r_lane; \
-        if (_lm < n_tok) { \
-            uint _sidx = base_idx + c0 + _lm; \
-            uint _tok = sorted_tok[_sidx]; \
-            uint _sl = sorted_slot[_sidx]; \
-            float _we = sorted_weight[_sidx]; \
-            uint _col = row_base + sg_n + (rn_off) + c_lane; \
-            ulong _ob = ((ulong)_tok * 8ul + (ulong)_sl) * (ulong)Q4_HIDDEN + (ulong)_col; \
-            batch_moe_out[_ob + 0ul] = (acc_m).thread_elements()[0] * _we; \
-            batch_moe_out[_ob + 1ul] = (acc_m).thread_elements()[1] * _we; \
-        } \
-    } while (0)
-    Q4_ST_DN(acc00, 0u,  0u); Q4_ST_DN(acc01, 0u,  8u); Q4_ST_DN(acc02, 0u, 16u); Q4_ST_DN(acc03, 0u, 24u);
-    Q4_ST_DN(acc10, 8u,  0u); Q4_ST_DN(acc11, 8u,  8u); Q4_ST_DN(acc12, 8u, 16u); Q4_ST_DN(acc13, 8u, 24u);
-    #undef Q4_ST_DN
+    threadgroup float* c_stage = &Bs[0][0]; // 1280 floats >= 16 * 64 = 1024 floats (0 extra SRAM!)
+    uint r_st = tid >> 4;          // 0..7
+    uint c4_st = (tid & 15u) << 2; // 0, 4, ..., 60 (16 consecutive lanes = 64 floats = 256 bytes!)
+
+    // Pass 0: rows 0..15 (sid 0 & sid 1)
+    if (sid < 2u) {
+        simdgroup_store(acc00, c_stage + 0u * 64u + sg_n +  0u, 64, ulong2(0, 0), false);
+        simdgroup_store(acc01, c_stage + 0u * 64u + sg_n +  8u, 64, ulong2(0, 0), false);
+        simdgroup_store(acc02, c_stage + 0u * 64u + sg_n + 16u, 64, ulong2(0, 0), false);
+        simdgroup_store(acc03, c_stage + 0u * 64u + sg_n + 24u, 64, ulong2(0, 0), false);
+        simdgroup_store(acc10, c_stage + 8u * 64u + sg_n +  0u, 64, ulong2(0, 0), false);
+        simdgroup_store(acc11, c_stage + 8u * 64u + sg_n +  8u, 64, ulong2(0, 0), false);
+        simdgroup_store(acc12, c_stage + 8u * 64u + sg_n + 16u, 64, ulong2(0, 0), false);
+        simdgroup_store(acc13, c_stage + 8u * 64u + sg_n + 24u, 64, ulong2(0, 0), false);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (r_st < n_tok) {
+        uint tok = as_type<uint>(As[r_st][0]);
+        uint sl  = as_type<uint>(As[r_st][1]);
+        float we = As[r_st][2];
+        ulong ob = ((ulong)tok * 8ul + (ulong)sl) * (ulong)Q4_HIDDEN + (ulong)(row_base + c4_st);
+        *(device float4*)(batch_moe_out + ob) = (*(threadgroup float4*)(c_stage + r_st * 64u + c4_st)) * we;
+    }
+    if (r_st + 8u < n_tok) {
+        uint lm = r_st + 8u;
+        uint tok = as_type<uint>(As[lm][0]);
+        uint sl  = as_type<uint>(As[lm][1]);
+        float we = As[lm][2];
+        ulong ob = ((ulong)tok * 8ul + (ulong)sl) * (ulong)Q4_HIDDEN + (ulong)(row_base + c4_st);
+        *(device float4*)(batch_moe_out + ob) = (*(threadgroup float4*)(c_stage + lm * 64u + c4_st)) * we;
+    }
+
+    // Pass 1: rows 16..31 (sid 2 & sid 3) — skipped completely if n_tok <= 16!
+    if (n_tok > 16u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sid >= 2u) {
+            simdgroup_store(acc00, c_stage + 0u * 64u + sg_n +  0u, 64, ulong2(0, 0), false);
+            simdgroup_store(acc01, c_stage + 0u * 64u + sg_n +  8u, 64, ulong2(0, 0), false);
+            simdgroup_store(acc02, c_stage + 0u * 64u + sg_n + 16u, 64, ulong2(0, 0), false);
+            simdgroup_store(acc03, c_stage + 0u * 64u + sg_n + 24u, 64, ulong2(0, 0), false);
+            simdgroup_store(acc10, c_stage + 8u * 64u + sg_n +  0u, 64, ulong2(0, 0), false);
+            simdgroup_store(acc11, c_stage + 8u * 64u + sg_n +  8u, 64, ulong2(0, 0), false);
+            simdgroup_store(acc12, c_stage + 8u * 64u + sg_n + 16u, 64, ulong2(0, 0), false);
+            simdgroup_store(acc13, c_stage + 8u * 64u + sg_n + 24u, 64, ulong2(0, 0), false);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (16u + r_st < n_tok) {
+            uint lm = 16u + r_st;
+            uint tok = as_type<uint>(As[lm][0]);
+            uint sl  = as_type<uint>(As[lm][1]);
+            float we = As[lm][2];
+            ulong ob = ((ulong)tok * 8ul + (ulong)sl) * (ulong)Q4_HIDDEN + (ulong)(row_base + c4_st);
+            *(device float4*)(batch_moe_out + ob) = (*(threadgroup float4*)(c_stage + r_st * 64u + c4_st)) * we;
+        }
+        if (24u + r_st < n_tok) {
+            uint lm = 24u + r_st;
+            uint tok = as_type<uint>(As[lm][0]);
+            uint sl  = as_type<uint>(As[lm][1]);
+            float we = As[lm][2];
+            ulong ob = ((ulong)tok * 8ul + (ulong)sl) * (ulong)Q4_HIDDEN + (ulong)(row_base + c4_st);
+            *(device float4*)(batch_moe_out + ob) = (*(threadgroup float4*)(c_stage + (r_st + 8u) * 64u + c4_st)) * we;
+        }
+    }
 }
 
 // E10. Batched Shared Expert Interleaved Gate+Up+SiLU (reuses fast 1-token/4-row or BM=32)
