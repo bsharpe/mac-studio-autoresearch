@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-11T17:19:34.424586+00:00",
+  "is_real_model": true,
+  "kv_precision": "bf16",
+  "engine": "mlx-lm",
+  "versions": {
+    "mlx": "0.32.5",
+    "mlx_lm": "0.32.3.dev27+g7b35ab571",
+    "python": "3.12.16"
+  },
+  "hardware": {
+    "model": "Mac16,9",
+    "device_name": "Apple M4 Max",
+    "architecture": "applegpu_g16s",
+    "memory_gib": 64.0,
+    "max_recommended_working_set_gib": 51.84,
+    "iogpu_wired_limit_mb": "0"
+  },
+  "model": {
+    "symlink": "models/qwen4-35b-a3b-4bit",
+    "snapshot": "a273992c21ffb7ce7fdfd67c360a6497d5bb364f"
+  },
+  "cold_load": {
+    "load_s": 5.211,
+    "active_memory_gib": 29.117
+  },
+  "single_stream_short": {
+    "prompt_tokens": 72,
+    "generation_tokens": 256,
+    "prompt_tps": 454.6533284639401,
+    "generation_tps": 74.89382758425221,
+    "ttft_ms": 159.39,
+    "wall_s": 3.58,
+    "peak_memory_gib": 29.375
+  },
+  "context_32k": {
+    "kv_dtype": "mlx.core.bfloat16",
+    "indexer_kv_dtype": "mlx.core.bfloat16",
+    "kv_offset_after_prefill": 32769,
+    "cold_prefill": {
+      "prompt_tokens": 32768,
+      "generation_tokens": 1,
+      "prompt_tps": 1561.6632731371549,
+      "generation_tps": 26201.36648334721,
+      "ttft_ms": 20984.51,
+      "wall_s": 20.986,
+      "peak_memory_gib": 32.159
+    },
+    "warm_turn": {
+      "prompt_tokens": 30,
+      "generation_tokens": 128,
+      "prompt_tps": 247.9161264400536,
+      "generation_tps": 65.8104622727296,
+      "ttft_ms": 122.03,
+      "wall_s": 2.069,
+      "peak_memory_gib": 30.125
+    }
+  },
+  "concurrent_c4_4k": {
+    "concurrency": 4,
+    "prompt_tokens_total": 16465,
+    "generation_tokens_total": 1024,
+    "prompt_tps": 1514.92,
+    "generation_tps_aggregate": 166.62,
+    "generation_tps_per_stream": 41.66,
+    "wall_s": 17.016,
+    "peak_memory_gib": 38.236
+  },
+  "coding_correctness": {
+    "passed": 6,
+    "total": 6,
+    "ok": true,
+    "error": null,
+    "generation_tps": 74.23326729231611,
+    "generation_tokens": 346,
+    "ttft_ms": 184.44
+  }
+}
