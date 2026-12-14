@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 pub const QWEN4_NUM_LAYERS: usize = 40;
+pub const QWEN4_MAX_CONTEXT_SUPPORTED: usize = 1_048_576;
 pub const QWEN4_NUM_LINEAR_LAYERS: usize = 30;
 pub const QWEN4_NUM_FULL_LAYERS: usize = 10;
 pub const QWEN4_HIDDEN_SIZE: usize = 2048;
@@ -1641,7 +1642,7 @@ impl Qwen4MappedCheckpoint {
             mmap_load_ms: self.mmap_load_ms,
             memory_budget: self.memory_budget(),
             context_floor: MIN_CONTEXT_FLOOR,
-            context_max: MAX_CONTEXT_SUPPORTED,
+            context_max: QWEN4_MAX_CONTEXT_SUPPORTED,
             kv_precision: "FP16/BF16 (strict 16-bit unquantized)".to_string(),
         }
     }

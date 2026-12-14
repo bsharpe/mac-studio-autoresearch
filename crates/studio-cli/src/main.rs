@@ -24,8 +24,8 @@ use studio_metal::{
 use studio_model::{
     DEFAULT_MODEL_NAME, MAX_CONTEXT_SUPPORTED, MIN_CONTEXT_FLOOR, ModelFamily,
     QWEN4_INDEXER_CACHE_BYTES_PER_TOKEN_BF16, QWEN4_KV_BYTES_PER_TOKEN_FP16,
-    Qwen3MappedCheckpoint, Qwen4MappedCheckpoint, Qwen4PleTokenHistory, detect_model_family,
-    validate_model_name,
+    QWEN4_MAX_CONTEXT_SUPPORTED, Qwen3MappedCheckpoint, Qwen4MappedCheckpoint,
+    Qwen4PleTokenHistory, detect_model_family, validate_model_name,
 };
 use studio_serve::chat_template::{
     ChatMessage, MessageContent, render_qwen3_chat_template, render_qwen4_chat_template,
@@ -272,15 +272,20 @@ const AUTO_CTX_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Resolves `--max-seq-len`: defaults to 131,072 (128k) whenever it fits inside the host GPU's
 /// `recommendedMaxWorkingSetSize`, and otherwise auto-sizes down (4096-aligned, strict 16-bit BF16 KV)
-/// for smaller-memory Apple9+ Macs (e.g. 32–36 GiB laptops). Explicit overrides allow 4,096..=262,144
-/// and are validated against actual working-set memory before allocation.
+/// for smaller-memory Apple9+ Macs (e.g. 32–36 GiB laptops). Explicit overrides allow
+/// `4,096..=262,144` for Qwen3 and `4,096..=1,048,576` for Qwen4, validated against actual
+/// working-set memory before allocation.
 fn resolve_max_seq_len_for_family(explicit: Option<usize>, family: ModelFamily) -> Result<u32> {
+    let max_supported = match family {
+        ModelFamily::Qwen3Moe => MAX_CONTEXT_SUPPORTED,
+        ModelFamily::Qwen4Moe => QWEN4_MAX_CONTEXT_SUPPORTED,
+    };
     if let Some(n) = explicit {
-        if n < MIN_RUNNABLE_CONTEXT || n > MAX_CONTEXT_SUPPORTED {
+        if n < MIN_RUNNABLE_CONTEXT || n > max_supported {
             bail!(
                 "--max-seq-len must be in {}..={} (got {})",
                 MIN_RUNNABLE_CONTEXT,
-                MAX_CONTEXT_SUPPORTED,
+                max_supported,
                 n
             );
         }
@@ -904,12 +909,12 @@ fn cmd_generate(
 
 fn cmd_serve(model_name: &str, host: &str, port: u16, max_seq_len: u32) -> Result<()> {
     if (max_seq_len as usize) < MIN_RUNNABLE_CONTEXT
-        || (max_seq_len as usize) > MAX_CONTEXT_SUPPORTED
+        || (max_seq_len as usize) > QWEN4_MAX_CONTEXT_SUPPORTED
     {
         bail!(
             "--max-seq-len must be in {}..={} (got {})",
             MIN_RUNNABLE_CONTEXT,
-            MAX_CONTEXT_SUPPORTED,
+            QWEN4_MAX_CONTEXT_SUPPORTED,
             max_seq_len
         );
     }
@@ -1721,12 +1726,12 @@ fn cmd_qwen4_serve(
     snapshot_slots: usize,
 ) -> Result<()> {
     if (max_seq_len as usize) < MIN_RUNNABLE_CONTEXT
-        || (max_seq_len as usize) > MAX_CONTEXT_SUPPORTED
+        || (max_seq_len as usize) > QWEN4_MAX_CONTEXT_SUPPORTED
     {
         bail!(
             "--max-seq-len must be in {}..={} (got {})",
             MIN_RUNNABLE_CONTEXT,
-            MAX_CONTEXT_SUPPORTED,
+            QWEN4_MAX_CONTEXT_SUPPORTED,
             max_seq_len
         );
     }
@@ -1841,5 +1846,24 @@ mod tests {
         assert!(validate_cli_flags(&s(&["serve", "--model-dir", "/tmp/x"])).is_err());
         assert!(validate_cli_flags(&s(&["bench", "--model-dir=/tmp/x"])).is_err());
         assert!(validate_cli_flags(&s(&["serve", "--model", "qwen4-35b-a3b-4bit"])).is_ok());
+    }
+
+    #[test]
+    fn max_seq_len_allows_1m_for_qwen4_and_caps_qwen3_at_256k() {
+        assert_eq!(
+            resolve_max_seq_len_for_family(Some(524_288), ModelFamily::Qwen4Moe).unwrap(),
+            524_288
+        );
+        assert_eq!(
+            resolve_max_seq_len_for_family(Some(1_048_576), ModelFamily::Qwen4Moe).unwrap(),
+            1_048_576
+        );
+        assert!(resolve_max_seq_len_for_family(Some(1_048_577), ModelFamily::Qwen4Moe).is_err());
+
+        assert_eq!(
+            resolve_max_seq_len_for_family(Some(262_144), ModelFamily::Qwen3Moe).unwrap(),
+            262_144
+        );
+        assert!(resolve_max_seq_len_for_family(Some(524_288), ModelFamily::Qwen3Moe).is_err());
     }
 }

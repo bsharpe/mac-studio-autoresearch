@@ -362,10 +362,14 @@ async fn handle_chat_completions(
         Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
+    let default_max_tokens = match profile {
+        ModelProfile::Qwen4 => 32_768,
+        ModelProfile::Qwen3Coder => 2048,
+    };
     let max_tokens = req
         .max_completion_tokens
         .or(req.max_tokens)
-        .unwrap_or(2048)
+        .unwrap_or(default_max_tokens)
         .max(1);
     let sampling = resolve_sampling(
         &state.tokenizer,

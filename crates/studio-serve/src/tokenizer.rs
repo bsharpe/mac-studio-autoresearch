@@ -34,8 +34,8 @@ struct GenerationConfig {
     top_p: f32,
     #[serde(default = "default_top_k")]
     top_k: usize,
-    #[serde(default = "default_rep_penalty")]
-    repetition_penalty: f32,
+    #[serde(default)]
+    repetition_penalty: Option<f32>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -204,7 +204,7 @@ impl ModelTokenizer {
                 temperature: default_temp(),
                 top_p: default_top_p(),
                 top_k: default_top_k(),
-                repetition_penalty: default_rep_penalty(),
+                repetition_penalty: None,
             }
         };
 
@@ -247,6 +247,11 @@ impl ModelTokenizer {
             })
             .unwrap_or_else(|| ModelProfile::from_model_name(model_name));
 
+        let repetition_penalty = gen_cfg.repetition_penalty.unwrap_or(match detected_profile {
+            ModelProfile::Qwen4 => 1.0,
+            ModelProfile::Qwen3Coder => default_rep_penalty(),
+        });
+
         Ok(Self {
             inner,
             model_name: model_name.to_string(),
@@ -256,7 +261,7 @@ impl ModelTokenizer {
                 temperature: gen_cfg.temperature,
                 top_p: gen_cfg.top_p,
                 top_k: gen_cfg.top_k,
-                repetition_penalty: gen_cfg.repetition_penalty,
+                repetition_penalty,
             },
             prefix_cache: Mutex::new(VecDeque::with_capacity(PREFIX_TOK_CACHE_CAP)),
         })
@@ -597,6 +602,7 @@ mod tests {
         assert!(!tok.is_eos(TOKEN_IM_END));
         assert!(!tok.is_eos(TOKEN_ENDOFTEXT));
         assert_eq!(tok.eos_token_ids().len(), 2);
+        assert!((tok.defaults().repetition_penalty - 1.0).abs() <= 1e-6);
     }
 
     #[test]
